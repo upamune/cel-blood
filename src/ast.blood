@@ -1,0 +1,185 @@
+namespace cel
+
+/// Zero-based index into one Ast. Add children before their parents.
+@derive(Copy, Eq, Hash, Show)
+pub struct ExprId { index: u64 }
+
+pub enum Literal {
+    Null, Bool(bool), Int(i64), Uint(u64), Double(f64), String(str), Bytes(Vec<u8>),
+}
+
+pub enum ExprKind {
+    Literal(Literal),
+    Ident(str),
+    Select { operand: ExprId, field: str, test_only: bool },
+    Call { target: Option<ExprId>, function: str, args: Vec<ExprId> },
+    List { elements: Vec<ExprId> },
+    Map { entries: Vec<(ExprId, ExprId)> },
+    Struct { type_name: str, fields: Vec<(str, ExprId)> },
+    Comprehension {
+        iter_var: str, iter_range: ExprId,
+        accu_var: str, accu_init: ExprId,
+        loop_condition: ExprId, loop_step: ExprId, result: ExprId,
+    },
+}
+
+pub struct Expr { span: Span, kind: ExprKind }
+
+/// An append-only arena. Keep the root ID separately to allow subexpressions
+/// and macro expansions to share nodes without cloning their subtrees.
+pub struct Ast { priv nodes: Vec<Expr> }
+
+pub fn Ast.new() -> Ast { Ast { nodes: [] } }
+
+pub fn Ast.add(mut ast: Ast, span: Span, move kind: ExprKind) -> ExprId {
+    let id = ExprId { index: ast.nodes.len() }
+    ast.nodes.push(Expr { span, kind: move kind })
+    id
+}
+
+pub fn Ast.len(ast: Ast) -> u64 { ast.nodes.len() }
+
+pub fn Ast.get_view(ast: Ast, id: ExprId) -> Option<view Expr> from { ast } {
+    ast.nodes.get_view(id.index)
+}
+
+@derive(Copy, Eq, Show)
+pub enum FormatError { InvalidId(ExprId), DepthLimit, SizeLimit }
+
+/// Canonical debug spelling. Comprehensions use an internal function form
+/// because a lowered comprehension has no unique source macro.
+pub fn format_expr(ast: Ast, root: ExprId) -> str fails { FormatError } {
+    let out = ""
+    let remaining: u64 = 1_000_000
+    append_expr(ast, root, 0, mut remaining, mut out)?
+    out
+}
+
+priv fn append_literal(lit: Literal, mut out: str) {
+    match lit {
+        .Null => out.push("null"),
+        .Bool(b) => out.push("$b"),
+        .Int(i) => std.text.push_i64(mut out, i),
+        .Uint(u) => out.push("${u}u"),
+        .Double(d) => std.text.push_f64_shortest(mut out, d),
+        .String(s) => out.push(std.json.encode(s)),
+        .Bytes(bs) => {
+            out.push("b\"")
+            for b in bs {
+                out.push("\\x")
+                std.text.push_hex_u64(mut out, b.to_u64(), 2)
+            }
+            out.push("\"")
+        },
+    }
+}
+
+priv fn append_args(ast: Ast, ids: [ExprId], depth: u64, mut remaining: u64, mut out: str) fails { FormatError } {
+    for i in 0..ids.len() {
+        if i != 0 { out.push(", ") }
+        append_expr(ast, ids[i], depth, mut remaining, mut out)?
+    }
+}
+
+priv fn infix(name: str) -> Option<str> {
+    match name {
+        "_+_" => .Some("+"), "_-_" => .Some("-"), "_*_" => .Some("*"),
+        "_/_" => .Some("/"), "_%_" => .Some("%"), "_==_" => .Some("=="),
+        "_!=_" => .Some("!="), "_<_" => .Some("<"), "_<=_" => .Some("<="),
+        "_>_" => .Some(">"), "_>=_" => .Some(">="), "_&&_" => .Some("&&"),
+        "_||_" => .Some("||"), "@in" => .Some("in"),
+        _ => .None,
+    }
+}
+
+priv fn append_call(ast: Ast, target: Option<ExprId>, name: str, args: [ExprId],
+                    depth: u64, mut remaining: u64, mut out: str) fails { FormatError } {
+    if target is .Some(id) {
+        append_expr(ast, id, depth, mut remaining, mut out)?
+        out.push(".")
+    } else if args.len() == 1 && (name == "!_" || name == "-_") {
+        out.push(if name == "!_" { "!(" } else { "-(" })
+        append_expr(ast, args[0], depth, mut remaining, mut out)?
+        out.push(")")
+        return
+    } else if args.len() == 2 && name == "_[_]" {
+        append_expr(ast, args[0], depth, mut remaining, mut out)?
+        out.push("[")
+        append_expr(ast, args[1], depth, mut remaining, mut out)?
+        out.push("]")
+        return
+    } else if args.len() == 2 && infix(name) is .Some(op) {
+        out.push("(")
+        append_expr(ast, args[0], depth, mut remaining, mut out)?
+        out.push(" $op ")
+        append_expr(ast, args[1], depth, mut remaining, mut out)?
+        out.push(")")
+        return
+    } else if args.len() == 3 && name == "_?_:_" {
+        out.push("(")
+        append_expr(ast, args[0], depth, mut remaining, mut out)?
+        out.push(" ? ")
+        append_expr(ast, args[1], depth, mut remaining, mut out)?
+        out.push(" : ")
+        append_expr(ast, args[2], depth, mut remaining, mut out)?
+        out.push(")")
+        return
+    }
+    out.push(name)
+    out.push("(")
+    append_args(ast, args, depth, mut remaining, mut out)?
+    out.push(")")
+}
+
+priv fn append_expr(ast: Ast, id: ExprId, depth: u64, mut remaining: u64, mut out: str) fails { FormatError } {
+    // Guard cyclic IDs and exponential expansion of shared subexpressions.
+    if depth >= 256 { fail .DepthLimit }
+    if remaining == 0 { fail .SizeLimit }
+    remaining -= 1
+    let .Some(expr) = ast.get_view(id) else { fail .InvalidId(id) }
+    let next = depth + 1
+    match expr.kind {
+        .Literal(lit) => append_literal(lit, mut out),
+        .Ident(name) => out.push(name),
+        .Select { operand, field, test_only } => {
+            if test_only { out.push("has(") }
+            append_expr(ast, operand, next, mut remaining, mut out)?
+            out.push(".$field")
+            if test_only { out.push(")") }
+        },
+        .Call { target, function, args } => append_call(ast, target, function, args, next, mut remaining, mut out)?,
+        .List(elements) => {
+            out.push("[")
+            append_args(ast, elements, next, mut remaining, mut out)?
+            out.push("]")
+        },
+        .Map(entries) => {
+            out.push("{")
+            for i in 0..entries.len() {
+                if i != 0 { out.push(", ") }
+                append_expr(ast, entries[i].0, next, mut remaining, mut out)?
+                out.push(": ")
+                append_expr(ast, entries[i].1, next, mut remaining, mut out)?
+            }
+            out.push("}")
+        },
+        .Struct { type_name, fields } => {
+            out.push(type_name)
+            out.push("{")
+            for i in 0..fields.len() {
+                if i != 0 { out.push(", ") }
+                out.push(fields[i].0)
+                out.push(": ")
+                append_expr(ast, fields[i].1, next, mut remaining, mut out)?
+            }
+            out.push("}")
+        },
+        .Comprehension { iter_var, iter_range, accu_var, accu_init, loop_condition, loop_step, result } => {
+            out.push("@comprehension($iter_var, ")
+            append_expr(ast, iter_range, next, mut remaining, mut out)?
+            out.push(", $accu_var, ")
+            append_args(ast, [accu_init, loop_condition, loop_step, result], next, mut remaining, mut out)?
+            out.push(")")
+        },
+    }
+}

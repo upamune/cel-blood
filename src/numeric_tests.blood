@@ -1,0 +1,122 @@
+namespace cel
+
+/// Ranks give the expected mathematical order independently of cel_cmp.
+/// Rank zero is unordered. Repeated ranks are distinct representations.
+priv struct Sample { rank: u64, value: Value }
+
+priv fn samples() -> Vec<Sample> {
+    [
+        .{ rank: 1, value: .Double(std.f64.NEG_INFINITY) },
+        .{ rank: 2, value: .Int(std.i64.MIN) },
+        .{ rank: 2, value: .Double(-9223372036854775808.0) },
+        .{ rank: 3, value: .Int(-1) },
+        .{ rank: 4, value: .Double(-0.5) },
+        .{ rank: 5, value: .Int(0) },
+        .{ rank: 5, value: .Uint(0) },
+        .{ rank: 5, value: .Double(-0.0) },
+        .{ rank: 5, value: .Double(0.0) },
+        .{ rank: 6, value: .Double(0.5) },
+        .{ rank: 7, value: .Uint(1) },
+        .{ rank: 7, value: .Int(1) },
+        .{ rank: 7, value: .Double(1.0) },
+        .{ rank: 8, value: .Int(9007199254740991) },
+        .{ rank: 9, value: .Double(9007199254740992.0) },
+        .{ rank: 9, value: .Uint(9007199254740992) },
+        .{ rank: 10, value: .Int(9007199254740993) },
+        .{ rank: 10, value: .Uint(9007199254740993) },
+        .{ rank: 11, value: .Int(std.i64.MAX) },
+        .{ rank: 12, value: .Double(9223372036854775808.0) },
+        .{ rank: 12, value: .Uint(9223372036854775808) },
+        .{ rank: 13, value: .Uint(std.u64.MAX) },
+        .{ rank: 14, value: .Double(18446744073709551616.0) },
+        .{ rank: 15, value: .Double(std.f64.INFINITY) },
+        .{ rank: 0, value: .Double(std.f64.NAN) },
+    ]
+}
+
+priv struct NumericModel { cases: Vec<Sample>, drop_sign_guard: bool }
+
+@derive(Copy, Eq, Hash)
+priv struct Pair { left: u64, right: u64 }
+
+impl verify.Model<Pair, u64> for NumericModel {
+    fn init(m: NumericModel, mut out: Vec<Pair>) {
+        for i in 0..m.cases.len() { out.push(Pair { left: i, right: 0 }) }
+    }
+
+    fn actions(m: NumericModel, s: Pair, mut out: Vec<u64>) {
+        if s.right == 0 {
+            for j in 1..m.cases.len() { out.push(j) }
+        }
+    }
+
+    fn step(m: NumericModel, s: Pair, a: u64) -> Option<Pair> {
+        if s.right != 0 || a == 0 || a >= m.cases.len() { return .None }
+        .Some(Pair { left: s.left, right: a })
+    }
+
+    fn check(m: NumericModel, s: Pair, mut broken: Vec<verify.FailureId>) {
+        let x = m.cases[s.left]
+        let y = m.cases[s.right]
+        let expected: Option<Ordering> = if x.rank == 0 || y.rank == 0 {
+            .None
+        } else {
+            .Some(std.Ord.cmp(x.rank, y.rank))
+        }
+        let actual = cel_cmp(x.value, y.value)
+        if m.drop_sign_guard && x.value is .Int(i) && y.value is .Uint(u) {
+            // Mutation of int_uint: allow negatives to wrap into the unsigned domain.
+            actual = .Some(std.Ord.cmp(i.to_u64(), u))
+        }
+        if actual != expected || cel_eq(x.value, y.value) != (expected == .Some(.Equal)) {
+            broken.push(verify.FailureId.invariant("numeric order", .Custom("rank mismatch")))
+        }
+    }
+}
+
+test "numeric rank matrix is Proved and catches a missing sign guard" {
+    let model = NumericModel { cases: samples(), drop_sign_guard: false }
+    let spec = verify.spec<NumericModel, Pair, u64>(move model)
+    let result = spec.try_explore(.{})
+    result.verdict.assert_proved()
+    assert result.space.states_len() == 625
+    assert result.space.generated_edges() == 600
+    let mutant = NumericModel { cases: samples(), drop_sign_guard: true }
+    let bad = verify.spec<NumericModel, Pair, u64>(move mutant).try_explore(.{})
+    verify.breaks("drop negative guard", bad.verdict, op: .Some("numeric order")).assert_caught()
+}
+
+priv fn draw_number(mut t: std.Tape) -> Value {
+    match t.pick(3) {
+        0 => .Int(t.draw<u64>().to_i64()),
+        1 => .Uint(t.draw<u64>()),
+        _ => .Double(std.f64.from_bits(t.draw<u64>())),
+    }
+}
+
+priv fn numeric_laws(mut t: std.Tape) -> bool {
+    let x = draw_number(mut t)
+    let y = draw_number(mut t)
+    let z = draw_number(mut t)
+    let xy = cel_cmp(x, y)
+    let yx = cel_cmp(y, x)
+    let yz = cel_cmp(y, z)
+    let xz = cel_cmp(x, z)
+    let nan = (x is .Double(a) && a.is_nan()) || (y is .Double(b) && b.is_nan())
+    if xy.is_none() != nan || yx.is_none() != nan { return false }
+    if cel_eq(x, y) != (xy == .Some(.Equal)) || cel_eq(y, x) != cel_eq(x, y) { return false }
+    if xy == .Some(.Less) && yx != .Some(.Greater) { return false }
+    if xy == .Some(.Greater) && yx != .Some(.Less) { return false }
+    if xy == .Some(.Equal) && yz != xz { return false }
+    if xy == .Some(.Less) && yz == .Some(.Less) && xz != .Some(.Less) { return false }
+    if xy == .Some(.Greater) && yz == .Some(.Greater) && xz != .Some(.Greater) { return false }
+    true
+}
+
+test "numeric order laws on arbitrary bits" (seed: u64, mut t: std.Tape) {
+    assert numeric_laws(mut t)
+}
+
+test "numeric order property" {
+    verify.property(trials: 200) { mut t => numeric_laws(mut t) }
+}

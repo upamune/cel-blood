@@ -1,0 +1,94 @@
+namespace cel
+
+/// Half-open UTF-8 byte offsets in the original source. EOF is [len, len).
+@derive(Copy, Eq, Show)
+pub struct Span { start: u64, end: u64 }
+
+@derive(Eq)
+pub enum ParseErrorKind {
+    Syntax(str), InvalidLiteral(str), InvalidEscape, UnterminatedString,
+    DepthLimit(u64), SizeLimit(u64), InvalidMacro(str),
+}
+
+@derive(Eq)
+pub struct ParseError { span: Span, kind: ParseErrorKind }
+
+@derive(Eq)
+pub enum CheckErrorKind {
+    UnknownIdent(str), UnknownOverload(str), UnknownType(str), NoSuchField(str),
+    TypeMismatch { expected: str, actual: str },
+    DuplicateKey, DuplicateField(str), InvalidArgument(str), DepthLimit(u64),
+}
+
+@derive(Eq)
+pub struct CheckError { span: Span, kind: CheckErrorKind }
+
+@derive(Eq)
+pub enum EvalErrorKind {
+    UnknownIdent(str), UnknownOverload(str), TypeMismatch { expected: str, actual: str },
+    DivisionByZero, ModuloByZero, IntegerOverflow, TimestampOverflow, DurationOverflow,
+    IndexOutOfBounds(i64), NoSuchKey, NoSuchField(str), DuplicateKey,
+    InvalidArgument(str), Regex(str), CostLimitExceeded(u64), DepthLimit(u64),
+}
+
+/// Standalone operations (e.g. time constructors) may have no source location.
+@derive(Eq)
+pub struct EvalError { kind: EvalErrorKind, span: Option<Span> = .None }
+
+impl std.Show for ParseError {
+    fn show(e: ParseError, mut s: str) {
+        s.push("parse error at bytes ${e.span.start}..${e.span.end}: ")
+        s.push(match e.kind {
+            .Syntax(msg) => msg.clone(),
+            .InvalidLiteral(msg) => "invalid literal: $msg",
+            .InvalidEscape => "invalid escape sequence",
+            .UnterminatedString => "unterminated string",
+            .DepthLimit(n) => "nesting depth exceeds $n",
+            .SizeLimit(n) => "input size exceeds $n bytes",
+            .InvalidMacro(msg) => "invalid macro: $msg",
+        })
+    }
+}
+
+impl std.Show for CheckError {
+    fn show(e: CheckError, mut s: str) {
+        s.push("check error at bytes ${e.span.start}..${e.span.end}: ")
+        s.push(match e.kind {
+            .UnknownIdent(name) => "unknown identifier $name",
+            .UnknownOverload(name) => "no matching overload for $name",
+            .UnknownType(name) => "unknown type $name",
+            .NoSuchField(name) => "no such field $name",
+            .TypeMismatch { expected, actual } => "expected $expected, got $actual",
+            .DuplicateKey => "duplicate map key",
+            .DuplicateField(name) => "duplicate field $name",
+            .InvalidArgument(msg) => "invalid argument: $msg",
+            .DepthLimit(n) => "nesting depth exceeds $n",
+        })
+    }
+}
+
+impl std.Show for EvalError {
+    fn show(e: EvalError, mut s: str) {
+        s.push("evaluation error")
+        if e.span is .Some(at) { s.push(" at bytes ${at.start}..${at.end}") }
+        s.push(": ")
+        s.push(match e.kind {
+            .UnknownIdent(name) => "unknown identifier $name",
+            .UnknownOverload(name) => "no matching overload for $name",
+            .TypeMismatch { expected, actual } => "expected $expected, got $actual",
+            .DivisionByZero => "division by zero",
+            .ModuloByZero => "modulo by zero",
+            .IntegerOverflow => "integer overflow",
+            .TimestampOverflow => "timestamp out of range",
+            .DurationOverflow => "duration out of range",
+            .IndexOutOfBounds(i) => "index $i out of bounds",
+            .NoSuchKey => "no such key",
+            .NoSuchField(name) => "no such field $name",
+            .DuplicateKey => "duplicate map key",
+            .InvalidArgument(msg) => "invalid argument: $msg",
+            .Regex(msg) => "regular expression error: $msg",
+            .CostLimitExceeded(n) => "cost limit $n exceeded",
+            .DepthLimit(n) => "nesting depth exceeds $n",
+        })
+    }
+}

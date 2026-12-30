@@ -1,0 +1,30 @@
+namespace cel
+
+/// Type arguments are retained for checking. CEL runtime names erase them.
+@derive(Eq)
+pub enum Type {
+    Dyn, Null, Bool, Int, Uint, Double, String, Bytes, Timestamp, Duration,
+    List(Box<Type>),
+    Map(Box<Type>, Box<Type>),
+    Type(Box<Type>),
+    Object(str),
+}
+
+pub fn Type.type_name(t: Type) -> str {
+    match t {
+        .Dyn => "dyn",
+        .Null => "null_type",
+        .Bool => "bool",
+        .Int => "int",
+        .Uint => "uint",
+        .Double => "double",
+        .String => "string",
+        .Bytes => "bytes",
+        .Timestamp => "google.protobuf.Timestamp",
+        .Duration => "google.protobuf.Duration",
+        .List(_) => "list",
+        .Map(_, _) => "map",
+        .Type(_) => "type",
+        .Object(name) => name.clone(),
+    }
+}

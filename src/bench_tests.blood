@@ -1,0 +1,13 @@
+namespace cel
+
+pub fn bench_numeric_compare(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        let u = std.u64.black_box(9007199254740993)
+        let d = std.f64.black_box(9007199254740992.0)
+        if cel_cmp(.Uint(u), .Double(d)) == .Some(.Greater) {
+            total = total.wrapping_add(1)
+        }
+    }
+    total
+}

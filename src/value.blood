@@ -1,0 +1,208 @@
+namespace cel
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Timestamp { priv seconds: i64, priv nanos: i32 }
+
+@derive(Copy, Eq, Ord, Show)
+pub struct Duration { priv seconds: i64, priv nanos: i32 }
+
+pub fn Timestamp.seconds(t: Timestamp) -> i64 { t.seconds }
+pub fn Timestamp.nanos(t: Timestamp) -> i32 { t.nanos }
+pub fn Duration.seconds(d: Duration) -> i64 { d.seconds }
+pub fn Duration.nanos(d: Duration) -> i32 { d.nanos }
+
+/// Carry whole seconds, then choose floor (timestamps) or truncate toward
+/// zero (durations). Bound the input before adding the at-most-three-second
+/// adjustment, including when the caller supplies i64.MIN or i64.MAX.
+priv fn normalize_time(seconds: i64, nanos: i32, timestamp: bool) -> Option<(i64, i32)> {
+    let lo: i64 = if timestamp { -62_135_596_800 } else { -315_576_000_000 }
+    let hi: i64 = if timestamp { 253_402_300_799 } else { 315_576_000_000 }
+    if seconds < lo - 3 || seconds > hi + 3 { return .None }
+    let s = seconds + (nanos / 1_000_000_000).to_i64()
+    let n = nanos % 1_000_000_000
+    if n < 0 && (timestamp || s > 0) {
+        s -= 1
+        n += 1_000_000_000
+    } else if !timestamp && n > 0 && s < 0 {
+        s += 1
+        n -= 1_000_000_000
+    }
+    if s < lo || s > hi { return .None }
+    .Some((s, n))
+}
+
+pub fn Timestamp.new(seconds: i64, nanos: i32) -> Timestamp fails { EvalError } {
+    let .Some(parts) = normalize_time(seconds, nanos, true) else {
+        fail EvalError { kind: .TimestampOverflow }
+    }
+    Timestamp { seconds: parts.0, nanos: parts.1 }
+}
+
+pub fn Duration.new(seconds: i64, nanos: i32) -> Duration fails { EvalError } {
+    let .Some(parts) = normalize_time(seconds, nanos, false) else {
+        fail EvalError { kind: .DurationOverflow }
+    }
+    Duration { seconds: parts.0, nanos: parts.1 }
+}
+
+/// Numeric keys preserve their original tag for iteration, but compare and
+/// hash identically across the overlap of the signed and unsigned domains.
+pub enum MapKey { Bool(bool), Int(i64), Uint(u64), String(str) }
+
+impl std.Eq for MapKey {
+    fn eq(a: MapKey, b: MapKey) -> bool {
+        match a {
+            .Bool(x) => b is .Bool(y) && x == y,
+            .String(x) => b is .String(y) && x == y,
+            .Int(x) => match b {
+                .Int(y) => x == y,
+                .Uint(y) => x >= 0 && x.to_u64() == y,
+                _ => false,
+            },
+            .Uint(x) => match b {
+                .Uint(y) => x == y,
+                .Int(y) => y >= 0 && x == y.to_u64(),
+                _ => false,
+            },
+        }
+    }
+}
+
+impl std.Hash for MapKey {
+    fn hash(k: MapKey) -> u64 {
+        match k {
+            .Int(i) if i >= 0 => std.Hash.hash(i.to_u64()),
+            .Int(i) => std.Hash.hash(i),
+            .Uint(u) => std.Hash.hash(u),
+            .Bool(b) => std.Hash.hash(b),
+            .String(s) => std.Hash.hash(s),
+        }
+    }
+}
+
+pub struct ObjectValue {
+    type_name: str,
+    fields: Map<str, Value>,
+}
+
+/// Use the enum constructors directly. Map and object keys are unique.
+pub enum Value {
+    Null, Bool(bool), Int(i64), Uint(u64), Double(f64), String(str), Bytes(Vec<u8>),
+    Timestamp(Timestamp), Duration(Duration), List(Vec<Value>),
+    Map(Map<MapKey, Value>), Object(ObjectValue), Type(Type),
+}
+
+pub fn Value.type_name(v: Value) -> str {
+    match v {
+        .Null => "null_type",
+        .Bool(_) => "bool",
+        .Int(_) => "int",
+        .Uint(_) => "uint",
+        .Double(_) => "double",
+        .String(_) => "string",
+        .Bytes(_) => "bytes",
+        .Timestamp(_) => "google.protobuf.Timestamp",
+        .Duration(_) => "google.protobuf.Duration",
+        .List(_) => "list",
+        .Map(_) => "map",
+        .Object(obj) => obj.type_name.clone(),
+        .Type(_) => "type",
+    }
+}
+
+priv fn reverse_order(o: Ordering) -> Ordering {
+    match o { .Less => .Greater, .Greater => .Less, .Equal => .Equal }
+}
+
+priv fn int_uint(i: i64, u: u64) -> Ordering {
+    if i < 0 { return .Less }
+    std.Ord.cmp(i.to_u64(), u)
+}
+
+/// NaN has already been excluded. Compare with the truncated double only
+/// inside the cast's exact domain. A fractional part matters only on ties.
+priv fn int_double(i: i64, d: f64) -> Ordering {
+    if d < -9223372036854775808.0 { return .Greater }
+    if d >= 9223372036854775808.0 { return .Less }
+    let whole = std.Ord.cmp(i, d.to_i64())
+    if whole != .Equal { return whole }
+    std.Ord.cmp(d.trunc(), d)
+}
+
+priv fn uint_double(u: u64, d: f64) -> Ordering {
+    if d < 0.0 { return .Greater }
+    if d >= 18446744073709551616.0 { return .Less }
+    let whole = std.Ord.cmp(u, d.to_u64())
+    if whole != .Equal { return whole }
+    std.Ord.cmp(d.trunc(), d)
+}
+
+/// None means NaN or an unsupported ordering. The evaluator can distinguish
+/// these cases by checking operand types before dispatch.
+pub fn cel_cmp(a: Value, b: Value) -> Option<Ordering> {
+    if a is .Double(x) && x.is_nan() { return .None }
+    if b is .Double(y) && y.is_nan() { return .None }
+    match a {
+        .Int(i) => match b {
+            .Int(j) => .Some(std.Ord.cmp(i, j)),
+            .Uint(u) => .Some(int_uint(i, u)),
+            .Double(d) => .Some(int_double(i, d)),
+            _ => .None,
+        },
+        .Uint(u) => match b {
+            .Int(i) => .Some(reverse_order(int_uint(i, u))),
+            .Uint(v) => .Some(std.Ord.cmp(u, v)),
+            .Double(d) => .Some(uint_double(u, d)),
+            _ => .None,
+        },
+        .Double(d) => match b {
+            .Int(i) => .Some(reverse_order(int_double(i, d))),
+            .Uint(u) => .Some(reverse_order(uint_double(u, d))),
+            .Double(e) => .Some(std.Ord.cmp(d, e)),
+            _ => .None,
+        },
+        .Bool(x) => if b is .Bool(y) { .Some(std.Ord.cmp(x, y)) } else { .None },
+        .String(x) => if b is .String(y) { .Some(std.text.cmp(x, y)) } else { .None },
+        .Bytes(x) => if b is .Bytes(y) { .Some(std.bytes.cmp(x, y)) } else { .None },
+        .Timestamp(x) => if b is .Timestamp(y) { .Some(std.Ord.cmp(x, y)) } else { .None },
+        .Duration(x) => if b is .Duration(y) { .Some(std.Ord.cmp(x, y)) } else { .None },
+        _ => .None,
+    }
+}
+
+pub fn MapKey.matches(k: MapKey, v: Value) -> bool {
+    match k {
+        .Bool(x) => v is .Bool(y) && x == y,
+        .String(x) => v is .String(y) && x == y,
+        .Int(x) => cel_eq(.Int(x), v),
+        .Uint(x) => cel_eq(.Uint(x), v),
+    }
+}
+
+priv fn maps_equal<K: std.Eq + std.Hash>(a: Map<K, Value>, b: Map<K, Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for k in a.keys_view() {
+        let .Some(x) = a.get_view(k) else { return false }
+        let .Some(y) = b.get_view(k) else { return false }
+        if !cel_eq(x, y) { return false }
+    }
+    true
+}
+
+pub fn cel_eq(a: Value, b: Value) -> bool {
+    match a {
+        .Null => b is .Null,
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() {
+                if !cel_eq(xs[i], ys[i]) { return false }
+            }
+            true
+        },
+        .Map(x) => b is .Map(y) && maps_equal(x, y),
+        .Object(x) => b is .Object(y) && x.type_name == y.type_name && maps_equal(x.fields, y.fields),
+        .Type(x) => b is .Type(y) && x.type_name() == y.type_name(),
+        _ => cel_cmp(a, b) == .Some(.Equal),
+    }
+}

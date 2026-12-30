@@ -1,0 +1,128 @@
+namespace cel
+
+test "numeric boundaries and fractional ties" {
+    assert cel_cmp(.Int(std.i64.MAX), .Double(9223372036854775808.0)) == .Some(.Less)
+    assert cel_eq(.Int(std.i64.MIN), .Double(-9223372036854775808.0))
+    assert cel_cmp(.Int(std.i64.MIN), .Double(-9223372036854777856.0)) == .Some(.Greater)
+    assert cel_cmp(.Uint(std.u64.MAX), .Double(18446744073709551616.0)) == .Some(.Less)
+    assert cel_cmp(.Uint(std.u64.MAX), .Double(18446744073709549568.0)) == .Some(.Greater)
+    assert cel_cmp(.Int(-1), .Uint(std.u64.MAX)) == .Some(.Less)
+    assert cel_cmp(.Int(std.i64.MAX), .Uint(9223372036854775808)) == .Some(.Less)
+    assert cel_eq(.Uint(9223372036854775808), .Double(9223372036854775808.0))
+    let pivot = Value.Double(9007199254740992.0)
+    assert cel_cmp(.Int(9007199254740991), pivot) == .Some(.Less)
+    assert cel_eq(.Int(9007199254740992), pivot)
+    assert cel_cmp(.Uint(9007199254740993), pivot) == .Some(.Greater)
+    assert cel_cmp(.Int(-9007199254740993), .Double(-9007199254740992.0)) == .Some(.Less)
+    assert cel_cmp(.Int(-2), .Double(-2.25)) == .Some(.Greater)
+    assert cel_cmp(.Uint(2), .Double(2.25)) == .Some(.Less)
+    assert cel_cmp(.Double(-0.25), .Uint(0)) == .Some(.Less)
+    assert cel_cmp(.Double(std.f64.from_bits(1)), .Int(0)) == .Some(.Greater)
+}
+
+test "IEEE zero infinities and NaN" {
+    let nan = Value.Double(std.f64.NAN)
+    let neg = Value.Double(std.f64.NEG_INFINITY)
+    let pos = Value.Double(std.f64.INFINITY)
+    assert !cel_eq(nan, nan)
+    assert cel_cmp(nan, .Uint(0)).is_none()
+    assert cel_cmp(.Int(1), nan).is_none()
+    assert cel_cmp(neg, .Int(std.i64.MIN)) == .Some(.Less)
+    assert cel_cmp(.Uint(std.u64.MAX), pos) == .Some(.Less)
+    assert cel_eq(pos, pos)
+    assert cel_eq(.Double(-0.0), .Uint(0))
+    assert cel_eq(.Double(-0.0), .Int(0))
+    assert cel_eq(.Double(-0.0), .Double(0.0))
+}
+
+test "map keys and structural equality" {
+    assert MapKey.Int(1) == MapKey.Uint(1)
+    assert MapKey.Uint(1).matches(.Double(1.0))
+    assert !MapKey.Int(1).matches(.Double(1.25))
+    assert !MapKey.Int(-1).matches(.Uint(std.u64.MAX))
+    assert !MapKey.Uint(9007199254740993).matches(.Double(9007199254740992.0))
+    assert MapKey.Bool(true).matches(.Bool(true))
+    assert !MapKey.String("1").matches(.Int(1))
+    let a: Map<MapKey, Value> = Map.new()
+    a.insert(.Int(1), .List([.Uint(2), .Null]))
+    a.insert(.Bool(true), .String("ok"))
+    assert a.contains(.Uint(1))
+    let b: Map<MapKey, Value> = Map.new()
+    b.insert(.Bool(true), .String("ok"))
+    b.insert(.Uint(1), .List([.Double(2.0), .Null]))
+    assert cel_eq(.Map(a.clone()), .Map(b.clone()))
+    b.insert(.Int(1), .List([.Null, .Uint(2)]))
+    assert b.len() == 2
+    assert !cel_eq(.Map(move a), .Map(move b))
+    let fields: Map<str, Value> = Map.new()
+    fields.insert("id", .Int(3))
+    let obj = Value.Object(ObjectValue { type_name: "demo.Item", fields: fields.clone() })
+    assert obj.type_name() == "demo.Item"
+    assert cel_eq(obj, obj)
+    assert !cel_eq(obj, .Object(ObjectValue { type_name: "other.Item", fields: move fields }))
+}
+
+test "timestamp normalizes before range checks" {
+    let before = Timestamp.new(0, -1)?
+    assert before.seconds() == -1 && before.nanos() == 999_999_999
+    assert Timestamp.new(-62_135_596_801, 1_000_000_000)? == Timestamp.new(-62_135_596_800, 0)?
+    assert Timestamp.new(253_402_300_800, -1)? == Timestamp.new(253_402_300_799, 999_999_999)?
+    assert (try Timestamp.new(-62_135_596_800, -1)).is_err()
+    assert (try Timestamp.new(253_402_300_799, 1_000_000_000)).is_err()
+    assert (try Timestamp.new(std.i64.MAX, std.i32.MAX)).is_err()
+    assert (try Timestamp.new(std.i64.MIN, std.i32.MIN)).is_err()
+    assert Timestamp.new(0, std.i32.MIN)? == Timestamp.new(-3, 852_516_352)?
+    assert cel_cmp(.Timestamp(before), .Timestamp(Timestamp.new(0, 0)?)) == .Some(.Less)
+}
+
+test "duration signs and protobuf component limits" {
+    let d = Duration.new(1, -1)?
+    assert d.seconds() == 0 && d.nanos() == 999_999_999
+    assert Duration.new(-1, 1)? == Duration.new(0, -999_999_999)?
+    assert Duration.new(-2, 1)? == Duration.new(-1, -999_999_999)?
+    assert Duration.new(0, std.i32.MIN)? == Duration.new(-2, -147_483_648)?
+    assert Duration.new(315_576_000_001, -1)? == Duration.new(315_576_000_000, 999_999_999)?
+    assert Duration.new(-315_576_000_001, 1)? == Duration.new(-315_576_000_000, -999_999_999)?
+    assert (try Duration.new(315_576_000_000, 1_000_000_000)).is_err()
+    assert (try Duration.new(-315_576_000_000, -1_000_000_000)).is_err()
+    assert (try Duration.new(std.i64.MAX, 0)).is_err()
+    assert cel_cmp(.Duration(d), .Duration(Duration.new(0, -1)?)) == .Some(.Greater)
+}
+
+test "type parameters and runtime names" {
+    let t = Type.Map(Box.new(Type.String), Box.new(Type.List(Box.new(Type.Int))))
+    assert t == t.clone()
+    assert t.type_name() == "map"
+    assert Type.Type(Box.new(t.clone())).type_name() == "type"
+    assert Type.Object("demo.T").type_name() == "demo.T"
+    assert Type.Timestamp.type_name() == "google.protobuf.Timestamp"
+    assert Type.Duration.type_name() == "google.protobuf.Duration"
+    assert Type.Dyn.type_name() == "dyn"
+    assert Value.Null.type_name() == "null_type"
+    assert Value.Type(move t).type_name() == "type"
+    assert cel_eq(.Type(.List(Box.new(Type.Int))), .Type(.List(Box.new(Type.Dyn))))
+    assert !cel_eq(.Type(.Int), .Type(.Uint))
+    assert !cel_eq(.Null, .Bool(false))
+    assert cel_cmp(.Bool(false), .Bool(true)) == .Some(.Less)
+    assert cel_cmp(.String("a"), .String("あ")) == .Some(.Less)
+    assert cel_cmp(.Bytes([0, 255]), .Bytes([1])) == .Some(.Less)
+    assert cel_cmp(.List([]), .List([])).is_none()
+    assert cel_cmp(.Bool(true), .Int(1)).is_none()
+}
+
+test "structured errors show source byte ranges" {
+    let at = Span { start: 1, end: 4 }
+    assert std.text.show(ParseError { span: at, kind: .InvalidEscape }) == "parse error at bytes 1..4: invalid escape sequence"
+    let err = CheckError { span: at, kind: .TypeMismatch { expected: "int", actual: "bool" } }
+    assert std.text.show(err) == "check error at bytes 1..4: expected int, got bool"
+    assert std.text.show(EvalError { kind: .DivisionByZero, span: .Some(at) }) == "evaluation error at bytes 1..4: division by zero"
+    assert std.text.show(EvalError { kind: .NoSuchKey }) == "evaluation error: no such key"
+}
+
+test "official regex searches substrings and rejects malformed patterns" {
+    let matcher = regex.Matcher.compile("a[0-9]+", .{})?
+    assert !matcher.matches("xa42y")
+    assert matcher.is_match_bytes_at("xa42y", 0)
+    assert !matcher.is_match_bytes_at("abc", 0)
+    assert (try regex.Matcher.compile("[", .{})).is_err()
+}

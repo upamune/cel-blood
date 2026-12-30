@@ -1,0 +1,232 @@
+namespace cel
+
+priv fn canonical(source: str) -> str fails { ParseError, FormatError } {
+    let tree = parse(source)?
+    format_expr(tree.ast, tree.root)?
+}
+
+test "operator precedence associativity and postfix calls" {
+    assert canonical("a || b && c == d + e * f ? g : h ? i : j")? ==
+        "((a || (b && (c == (d + (e * f))))) ? g : (h ? i : j))"
+    assert canonical("a-b-c+d/e%f")? == "(((a - b) - c) + ((d / e) % f))"
+    assert canonical("a < b <= c > d >= e != f in g")? == "((((((a < b) <= c) > d) >= e) != f) in g)"
+    assert canonical("!x.f(1,2,)[0].a || -n < .5e+2")? == "(!(x.f(1, 2)[0].a) || (-(n) < 50.0))"
+    assert canonical("!-1")? == "!(-1)"
+    assert canonical("a ? (b ? c : d) : e")? == "(a ? (b ? c : d) : e)"
+    assert canonical(".pkg.Msg{x: [.foo(), .y,],}.x[1]")? == ".pkg.Msg{x: [.foo(), .y]}.x[1]"
+    assert canonical("a // ignored\r+ 2\n + b")? == "(a + b)"
+    let tree = parse("  a.b[0]   // end")?
+    assert tree.ast.get_view(tree.root) is .Some(node) && node.span == Span { start: 2, end: 8 }
+}
+
+test "signed literal boundaries decimal hexadecimal and double" {
+    assert canonical("-9223372036854775808")? == "-9223372036854775808"
+    assert canonical("- 0X8000000000000000")? == "-9223372036854775808"
+    assert canonical("0xffffffffffffffffU")? == "18446744073709551615u"
+    assert canonical("0x7FFFFFFFFFFFFFFF")? == "9223372036854775807"
+    assert canonical("[-.5, 2E-1, -1e2, 1.0, 0u]")? == "[-0.5, 0.2, -100.0, 1.0, 0u]"
+    for input in ["9223372036854775808", "-9223372036854775809", "0x8000000000000000",
+                  "-0xffffffffffffffff", "0xG", "1.", "2.3u", "1e+2u", "2.0.5"] {
+        assert (try parse(input)).is_err()
+    }
+}
+
+test "reserved identifiers are legal only in field and receiver positions" {
+    for word in ["as", "break", "const", "continue", "else", "for", "function", "if", "import",
+                 "let", "loop", "package", "namespace", "return", "var", "void", "while"] {
+        assert (try parse(word)).is_err()
+        assert (try parse(".$word")).is_err()
+        assert canonical("x.$word()")? == "x.$word()"
+        assert canonical("Msg{$word: 1}.$word")? == "Msg{$word: 1}.$word"
+    }
+    for word in ["false", "true", "null", "in"] {
+        assert (try parse("x.$word")).is_err()
+        assert canonical("x.`$word`")? == "x.`$word`"
+    }
+    assert canonical("has(x.`/foo.txt`)")? == "has(x.`/foo.txt`)"
+}
+
+test "optional selectors indexes and ordered aggregate markers" {
+    assert canonical(".p.M{?foo:x.?key[?0], `a-b`:[?a,b,?c,], ?z:{?1:v, 2:w,},}")? ==
+        ".p.M{?foo: x.?key[?0], `a-b`: [?a, b, ?c], ?z: {?1: v, 2: w}}"
+    assert canonical("[ ?x. ?`a-b`[ ?k], y]")? == "[?x.?`a-b`[?k], y]"
+    for input in ["x.?a", "x[?0]", "[?x]", "{?k:v}", "M{?f:x}"] {
+        assert (try parse_with_options(input, optional_syntax: false)).is_err()
+    }
+    assert canonical("[[?x], ?[?y], {[?z]: v}]")? == "[[?x], ?[?y], {[?z]: v}]"
+    let disabled = try parse_with_options("x.?field", optional_syntax: false)
+    assert disabled is .Err(e) && e.span == Span { start: 1, end: 3 }
+    let opt = parse("msg.?field")?
+    assert opt.ast.get_view(opt.root) is .Some(node) &&
+        node.kind is .Call { target: .None, function: "_?._", args } && args.len() == 2
+}
+
+test "quantifier expansions preserve short circuit and count semantics" {
+    assert canonical("xs.all(x, p)")? ==
+        "@comprehension(x, xs, @result, true, @not_strictly_false(@result), (@result && p), @result)"
+    assert canonical("xs.exists(x, p)")? ==
+        "@comprehension(x, xs, @result, false, @not_strictly_false(!(@result)), (@result || p), @result)"
+    assert canonical("xs.exists_one(x, p)")? ==
+        "@comprehension(x, xs, @result, 0, true, (p ? (@result + 1) : @result), (@result == 1))"
+    assert canonical("xs.existsOne(x,p)")? == canonical("xs.exists_one(x,p)")?
+    for name in ["all", "exists", "exists_one", "existsOne"] {
+        assert canonical("xs.$name(i, v, p)")? == canonical("xs.$name(i, p)")?.replace("(i, xs", "(i, v, xs")
+    }
+    let tree = parse("has(x.y)")?
+    assert tree.ast.get_view(tree.root) is .Some(e) && e.kind is .Select { test_only: true, .. }
+}
+
+test "list and map comprehensions with optional predicates" {
+    assert canonical("xs.map(x, f)")? == "@comprehension(x, xs, @result, [], true, (@result + [f]), @result)"
+    assert canonical("xs.map(x, p, f)")? ==
+        "@comprehension(x, xs, @result, [], true, (p ? (@result + [f]) : @result), @result)"
+    assert canonical("xs.filter(x, p)")? == canonical("xs.map(x, p, x)")?
+    assert canonical("xs.transformList(k,v,f)")? ==
+        "@comprehension(k, v, xs, @result, [], true, (@result + [f]), @result)"
+    assert canonical("xs.transformList(k,v,p,f)")? ==
+        "@comprehension(k, v, xs, @result, [], true, (p ? (@result + [f]) : @result), @result)"
+    assert canonical("m.transformMap(k,v,f)")? ==
+        "@comprehension(k, v, m, @result, {}, true, cel.@mapInsert(@result, k, f), @result)"
+    assert canonical("m.transformMapEntry(k,v,p,f)")? ==
+        "@comprehension(k, v, m, @result, {}, true, (p ? cel.@mapInsert(@result, f) : @result), @result)"
+}
+
+test "bindings blocks and optional macros use hygienic internal identifiers" {
+    assert canonical("cel.bind(x, 1, x+x)")? == "@comprehension(@unused, [], x, 1, false, x, (x + x))"
+    assert canonical("cel.block([1,cel.index(0)+1],cel.index(1))")? == "cel.block([1, (@index0 + 1)], @index1)"
+    assert canonical("cel.iterVar(2,3)")? == "@it:2:3"
+    assert canonical("cel.accuVar(1,4)")? == "@ac:1:4"
+    assert canonical("x.optMap(y, f)")? ==
+        "@comprehension(@unused, [], @optional, x, false, @optional, (@optional.hasValue() ? @comprehension(@unused, [], y, @optional.value(), false, y, optional.of(f)) : optional.none()))"
+    assert canonical("x.optFlatMap(y, f)")? == canonical("x.optMap(y, f)")?.replace("optional.of(f)", "f")
+    let disabled = ParseOptions { standard_macros: false, macros2: false, bindings: false, block: false, optional_macros: false }
+    for input in ["has(x)", "xs.all(x, p)", "m.exists(i, v, p)", "cel.bind(x, 1, x)", "cel.index(0)", "x.optMap(y, f)"] {
+        let tree = parse_with_options(input, disabled)?
+        assert format_expr(tree.ast, tree.root)? == input
+    }
+}
+
+test "malformed expressions and invalid macro arguments return parse errors" {
+    for input in ["", "//", "x y", "[?", "[?]", "[1,,2]", "x[ ]", "x.?", "a.?b()", "x(,)", "a.",
+                  "a?b", "a?b?c:d:e", "f()()", "{k v}", "a{1:2}", "`id`", "x.`f`()", "!-x", "1 +", "(a"] {
+        assert (try parse(input)).is_err()
+    }
+    for input in ["has(x)", "has(f())", "has(x[0])", "has(has(x.y))", "x.map(1, 2)", "xs.exists(x,x,p)",
+                  "m.transformMap(k, 3, k)", "o.optMap(x.y,y)", "cel.bind(.x,1,x)", "cel.block(x,1)", "cel.index(-1)"] {
+        let result = try parse(input)
+        assert result is .Err(e) && e.kind is .InvalidMacro(_)
+    }
+    let bad: Vec<u8> = [39, 0xff, 39]
+    assert (try parse_bytes(bad, .{})).is_err()
+}
+
+test "depth and byte ceilings fail before unbounded recursion" {
+    let size = try parse_with_options("'猫'", max_source_bytes: 4)
+    assert size is .Err(e) && e.kind is .SizeLimit(4)
+    assert (try parse_with_options("((1))", max_depth: 2)).is_ok()
+    assert (try parse_with_options("(((1)))", max_depth: 2)).is_err()
+    for prefix in ["(", "[", "f(", "a[", "M{x:", "{x:", "true?1:", "!", "-", "1+", "a."] {
+        let input = ""
+        for _ in 0..4096 { input.push(prefix) }
+        input.push("1")
+        let result = try parse(input)
+        assert result is .Err(e) && e.kind is .DepthLimit(64)
+    }
+    let deep = ""
+    for _ in 0..2048 { deep.push("f(") }
+    let result = try parse_with_options(deep, max_depth: std.u64.MAX)
+    assert result is .Err(e) && e.kind is .DepthLimit(128)
+}
+
+priv fn parser_total(mut t: std.Tape) -> bool {
+    let data: Vec<u8> = []
+    let alphabet = "ab09xeE+-*/!<>=?:,.'\"\\;()[]{}@ \n"
+    let ascii = t.pick(2) == 0
+    let size = t.pick(257)
+    for _ in 0..size {
+        if ascii { data.push(alphabet.byte(t.pick(alphabet.len()))) }
+        else { data.push(t.draw<u8>()) }
+    }
+    match try parse_bytes(data, .{}) {
+        .Ok(tree) => tree.ast.get_view(tree.root).is_some(),
+        .Err(e) => e.span.start <= e.span.end && e.span.end <= data.len(),
+    }
+}
+
+priv fn generate_core(mut ast: Ast, mut t: std.Tape, depth: u64) -> ExprId {
+    let span = Span { start: 0, end: 0 }
+    let choice = if depth == 0 { t.pick(5) } else { t.pick(11) }
+    let kind: ExprKind = match choice {
+        0 => .Ident("x"),
+        1 => .Literal(.Int(t.draw<u64>().to_i64())),
+        2 => .Literal(.Uint(t.draw<u64>())),
+        3 => .Literal(.Bool(t.pick(2) == 0)),
+        4 => .Literal(.Bytes([t.draw<u8>(), t.draw<u8>()])),
+        5 => {
+            let operand = generate_core(mut ast, mut t, depth - 1)
+            .Select { operand, field: "key", test_only: false }
+        },
+        _ => {
+            let a = generate_core(mut ast, mut t, depth - 1)
+            let b = generate_core(mut ast, mut t, depth - 1)
+            match choice {
+                6 => .List { elements: [a, b], optional_indices: [1] },
+                7 => .Call { target: .Some(a), function: "f", args: [b] },
+                8 => .Call { target: .None, function: "_[_]", args: [a, b] },
+                9 => .Call { target: .None, function: "_+_", args: [a, b] },
+                _ => {
+                    let c = generate_core(mut ast, mut t, depth - 1)
+                    .Call { target: .None, function: "_?_:_", args: [a, b, c] }
+                },
+            }
+        },
+    }
+    ast.add(span, move kind)
+}
+
+// Both trees are postorder with no shared or discarded nodes. Comparing
+// edges by ID here checks structure as well as literal and operator tags.
+priv fn same_core(a: ExprKind, b: ExprKind) -> bool {
+    match a {
+        .Ident(x) => b is .Ident(y) && x == y,
+        .Literal(.Int(x)) => b is .Literal(.Int(y)) && x == y,
+        .Literal(.Uint(x)) => b is .Literal(.Uint(y)) && x == y,
+        .Literal(.Bool(x)) => b is .Literal(.Bool(y)) && x == y,
+        .Literal(.Bytes(x)) => b is .Literal(.Bytes(y)) && x == y,
+        .Select { operand, field, test_only } =>
+            b is .Select { operand: o, field: f, test_only: t } && operand == o && field == f && test_only == t,
+        .Call { target, function, args } =>
+            b is .Call { target: r, function: f, args: v } && target == r && function == f && args == v,
+        .List { elements, optional_indices } =>
+            b is .List { elements: xs, optional_indices: flags } && elements == xs && optional_indices == flags,
+        _ => false,
+    }
+}
+
+priv fn core_round_trip(mut t: std.Tape) -> bool {
+    let ast = Ast.new()
+    let root = generate_core(mut ast, mut t, 4)
+    let .Ok(source) = try format_expr(ast, root) else { return false }
+    let .Ok(tree) = try parse(source) else { return false }
+    if tree.root != root || tree.ast.len() != ast.len() { return false }
+    for index in 0..ast.len() {
+        let id = ExprId { index }
+        let .Some(a) = ast.get_view(id) else { return false }
+        let .Some(b) = tree.ast.get_view(id) else { return false }
+        if !same_core(a.kind, b.kind) { return false }
+    }
+    true
+}
+
+test "arbitrary source bytes produce a tree or bounded error" (seed: u64, mut t: std.Tape) {
+    assert parser_total(mut t)
+}
+
+test "core AST structure survives formatting and parsing" (seed: u64, mut t: std.Tape) {
+    assert core_round_trip(mut t)
+}
+
+test "parser totality and structural round trip properties" {
+    verify.property(trials: 200) { mut t => parser_total(mut t) }
+    verify.property(trials: 200) { mut t => core_round_trip(mut t) }
+}

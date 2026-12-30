@@ -1,0 +1,219 @@
+namespace cel
+
+// One-token lookahead. Leave integer magnitudes unsigned until the parser
+// knows whether a preceding minus belongs to the literal.
+@derive(Copy, Eq, Show)
+priv enum TokenKind {
+    Eof, Ident, Reserved, Escaped, True, False, Null, In,
+    Int, Uint, Double, String, Bytes,
+    Question, Colon, Or, And, Eq, Ne, Lt, Le, Gt, Ge,
+    Plus, Minus, Star, Slash, Percent, Bang, Dot, OptionalDot,
+    LBracket, OptionalBracket, RBracket, LParen, RParen, LBrace, RBrace, Comma,
+}
+
+priv struct Token {
+    kind: TokenKind, span: Span,
+    magnitude: u64 = 0,
+    literal: Literal = .Null,
+}
+
+priv fn byte_at(s: str, i: u64) -> u8 {
+    if i < s.len() { s.byte(i) } else { 0 }
+}
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn first_ident(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+priv fn hex_value(c: u8) -> u64 {
+    if digit(c) { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+priv fn word_kind(word: str) -> TokenKind {
+    match word {
+        "true" => .True, "false" => .False, "null" => .Null, "in" => .In,
+        "as" | "break" | "const" | "continue" | "else" | "for" | "function" |
+        "if" | "import" | "let" | "loop" | "package" | "namespace" | "return" |
+        "var" | "void" | "while" => .Reserved,
+        _ => .Ident,
+    }
+}
+
+priv fn number_token(s: str, start: u64) -> Token fails { ParseError } {
+    let i = start
+    let hex = s.byte(i) == '0' && byte_at(s, i + 1) is 'x' | 'X'
+    if hex {
+        i += 2
+        while hex_value(byte_at(s, i)) < 16 { i += 1 }
+        if i == start + 2 {
+            fail ParseError { span: .{ start, end: i }, kind: .InvalidLiteral("expected hexadecimal digits") }
+        }
+    } else {
+        while digit(byte_at(s, i)) { i += 1 }
+        let fraction = byte_at(s, i) == '.' && digit(byte_at(s, i + 1))
+        if fraction {
+            i += 1
+            while digit(byte_at(s, i)) { i += 1 }
+        }
+        let exponent = byte_at(s, i) is 'e' | 'E'
+        if exponent {
+            i += 1
+            if byte_at(s, i) is '+' | '-' { i += 1 }
+            if !digit(byte_at(s, i)) {
+                fail ParseError { span: .{ start, end: i }, kind: .InvalidLiteral("expected exponent digits") }
+            }
+            while digit(byte_at(s, i)) { i += 1 }
+        }
+        if fraction || exponent {
+            let span = Span { start, end: i }
+            let d = std.num.parse_f64(s[start..i]) ?? std.f64.INFINITY
+            if !d.is_finite() { fail ParseError { span, kind: .InvalidLiteral("double out of range") } }
+            return Token { kind: .Double, span, literal: .Double(d) }
+        }
+    }
+    let unsigned = byte_at(s, i) is 'u' | 'U'
+    let span = Span { start, end: if unsigned { i + 1 } else { i } }
+    let base: u64 = if hex { 16 } else { 10 }
+    let offset = if hex { start + 2 } else { start }
+    let magnitude: u64 = 0
+    for j in offset..i {
+        let d = hex_value(s.byte(j))
+        if magnitude > (std.u64.MAX - d) / base {
+            fail ParseError { span, kind: .InvalidLiteral("integer out of range") }
+        }
+        magnitude = magnitude * base + d
+    }
+    Token { kind: if unsigned { .Uint } else { .Int }, span, magnitude }
+}
+
+priv fn escape_error(start: u64, end: u64) -> ParseError {
+    ParseError { span: .{ start, end }, kind: .InvalidEscape }
+}
+
+// Hex and octal escapes denote Unicode code points in strings and single
+// octets in bytes. Unicode escapes are never valid in a bytes literal.
+priv fn escape(s: str, start: u64, bytes: bool, mut out: std.bytes.Bytes) -> u64 fails { ParseError } {
+    let i = start + 1
+    if i == s.len() { fail escape_error(start, i) }
+    let c = s.byte(i)
+    let octal = c >= '0' && c <= '3'
+    let width: u64 = match c {
+        'x' | 'X' => 2, 'u' if !bytes => 4, 'U' if !bytes => 8,
+        _ if octal => 3, _ => 0,
+    }
+    if width == 0 {
+        let b: u8 = match c {
+            'a' => 7, 'b' => 8, 'f' => 12, 'n' => 10, 'r' => 13, 't' => 9, 'v' => 11,
+            '\\' | '\'' | '"' | '?' | '`' => c,
+            _ => fail escape_error(start, i + std.text.decode_char(s, i).len),
+        }
+        out.push_byte(b)
+        return i + 1
+    }
+    if !octal { i += 1 }
+    let radix: u64 = if octal { 8 } else { 16 }
+    let value: u64 = 0
+    for _ in 0..width {
+        if i == s.len() { fail escape_error(start, i) }
+        let d = hex_value(s.byte(i))
+        if d >= radix { fail escape_error(start, i + std.text.decode_char(s, i).len) }
+        value = value * radix + d
+        i += 1
+    }
+    if value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff) { fail escape_error(start, i) }
+    if bytes { out.push_byte(value.to_u8()) } else { let _ = out.push_scalar(value.to_u32()) }
+    i
+}
+
+priv fn quoted_token(s: str, start: u64, quote: u64, raw: bool, bytes: bool) -> Token fails { ParseError } {
+    let q = s.byte(quote)
+    let triple = byte_at(s, quote + 1) == q && byte_at(s, quote + 2) == q
+    let width: u64 = if triple { 3 } else { 1 }
+    let i = quote + width
+    let out = std.bytes.Bytes.new()
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == q && (!triple || (byte_at(s, i + 1) == q && byte_at(s, i + 2) == q)) {
+            let span = Span { start, end: i + width }
+            if bytes { return Token { kind: .Bytes, span, literal: .Bytes(std.bytes.Bytes.into_vec(move out)) } }
+            let .Ok(text) = try out.to_str() else { fail ParseError { span, kind: .InvalidLiteral("UTF-8") } }
+            return Token { kind: .String, span, literal: .String(move text) }
+        }
+        if !triple && (c == 10 || c == 13) { break }
+        if c == '\\' && !raw {
+            i = escape(s, i, bytes, mut out)?
+        } else if c == 13 {
+            out.push_byte(10)
+            i += 1
+            if byte_at(s, i) == 10 { i += 1 }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    fail ParseError { span: .{ start, end: i }, kind: .UnterminatedString }
+}
+
+priv fn next_token(s: str, offset: u64) -> Token fails { ParseError } {
+    let i = offset
+    while i < s.len() {
+        if s.byte(i) is 9 | 10 | 12 | 13 | 32 {
+            i += 1
+        } else if s.byte(i) == '/' && byte_at(s, i + 1) == '/' {
+            while i < s.len() && s.byte(i) != 10 { i += 1 }
+        } else { break }
+    }
+    let start = i
+    if i == s.len() { return Token { kind: .Eof, span: .{ start, end: i } } }
+    let c = s.byte(i)
+    let n = byte_at(s, i + 1)
+    if digit(c) || (c == '.' && digit(n)) { return number_token(s, start)? }
+    if c is '\'' | '"' { return quoted_token(s, i, i, false, false)? }
+    if first_ident(c) {
+        i += 1
+        while first_ident(byte_at(s, i)) || digit(byte_at(s, i)) { i += 1 }
+        let word = s[start..i]
+        if byte_at(s, i) is '\'' | '"' {
+            match word {
+                "b" | "B" => return quoted_token(s, start, i, false, true)?,
+                "r" | "R" => return quoted_token(s, start, i, true, false)?,
+                "rb" | "rB" | "Rb" | "RB" | "br" | "bR" | "Br" | "BR" =>
+                    return quoted_token(s, start, i, true, true)?,
+                _ => {},
+            }
+        }
+        return Token { kind: word_kind(word), span: .{ start, end: i } }
+    }
+    if c == '`' {
+        i += 1
+        while i < s.len() {
+            let b = s.byte(i)
+            if !first_ident(b) && !digit(b) && !(b is '-' | '.' | '/' | ' ') { break }
+            i += 1
+        }
+        if i == start + 1 || byte_at(s, i) != '`' {
+            fail ParseError { span: .{ start, end: i }, kind: .Syntax("invalid escaped identifier") }
+        }
+        return Token { kind: .Escaped, span: .{ start, end: i + 1 } }
+    }
+    let pair: Option<TokenKind> = match (c, n) {
+        ('|', '|') => .Some(.Or), ('&', '&') => .Some(.And),
+        ('=', '=') => .Some(.Eq), ('!', '=') => .Some(.Ne),
+        ('<', '=') => .Some(.Le), ('>', '=') => .Some(.Ge),
+        ('.', '?') => .Some(.OptionalDot), ('[', '?') => .Some(.OptionalBracket),
+        _ => .None,
+    }
+    if pair is .Some(k) { return Token { kind: k, span: .{ start, end: i + 2 } } }
+    let kind: TokenKind = match c {
+        '?' => .Question, ':' => .Colon, '<' => .Lt, '>' => .Gt, '+' => .Plus,
+        '-' => .Minus, '*' => .Star, '/' => .Slash, '%' => .Percent, '!' => .Bang,
+        '.' => .Dot, '[' => .LBracket, ']' => .RBracket, '(' => .LParen, ')' => .RParen,
+        '{' => .LBrace, '}' => .RBrace, ',' => .Comma,
+        _ => fail ParseError { span: .{ start, end: i + std.text.decode_char(s, i).len }, kind: .Syntax("unexpected character") },
+    }
+    Token { kind, span: .{ start, end: i + 1 } }
+}

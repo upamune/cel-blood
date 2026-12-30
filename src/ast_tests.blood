@@ -25,9 +25,9 @@ test "AST literals lists maps and structs preserve order and tags" {
     let u = ast.add(loc, .Literal(.Uint(2)))
     let d = ast.add(loc, .Literal(.Double(2.0)))
     let bs = ast.add(loc, .Literal(.Bytes([0, 255])))
-    let list = ast.add(loc, .List([n, b, i, u, d, bs]))
-    let map = ast.add(loc, .Map([(b, list), (u, d)]))
-    let root = ast.add(loc, .Struct { type_name: "demo.Msg", fields: [("data", map), ("ok", b)] })
+    let list = ast.add(loc, .List { elements: [n, b, i, u, d, bs], optional_indices: [] })
+    let map = ast.add(loc, .Map { entries: [(b, list), (u, d)], optional_indices: [] })
+    let root = ast.add(loc, .Struct { type_name: "demo.Msg", fields: [("data", map), ("ok", b)], optional_indices: [] })
     assert format_expr(ast, root)? == "demo.Msg{data: {true: [null, true, -2, 2u, 2.0, b\"\\x00\\xff\"], 2u: 2.0}, ok: true}"
 }
 
@@ -40,7 +40,7 @@ test "AST comprehension and conditional debug form" {
     let yes = ast.add(loc, .Literal(.Bool(true)))
     let step = ast.add(loc, .Call { target: .None, function: "_?_:_", args: [x, yes, accu] })
     let root = ast.add(loc, .Comprehension {
-        iter_var: "x", iter_range: items, accu_var: "acc", accu_init: yes,
+        iter_var: "x", iter_var2: "", iter_range: items, accu_var: "acc", accu_init: yes,
         loop_condition: accu, loop_step: step, result: accu,
     })
     assert format_expr(ast, root)? == "@comprehension(x, xs, acc, true, acc, (x ? true : acc), acc)"
@@ -51,6 +51,6 @@ test "AST bad IDs and cycles fail safely" {
     let id = ExprId { index: 0 }
     assert ast.get_view(id).is_none()
     assert (try format_expr(ast, id)).is_err()
-    let root = ast.add(Span { start: 0, end: 0 }, .List([id]))
+    let root = ast.add(Span { start: 0, end: 0 }, .List { elements: [id], optional_indices: [] })
     assert (try format_expr(ast, root)).is_err()
 }

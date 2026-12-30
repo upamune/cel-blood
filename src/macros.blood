@@ -1,0 +1,137 @@
+namespace cel
+
+// Internals introduced here start with @, outside the CEL identifier grammar.
+// Only the root's reachable nodes are semantic. Argument syntax such as the
+// variable in a binding can remain in the append-only arena.
+priv fn macro_error(span: Span, move message: str) -> ParseError {
+    ParseError { span, kind: .InvalidMacro(move message) }
+}
+
+priv fn variable(ast: Ast, id: ExprId, span: Span) -> str fails { ParseError } {
+    if ast.get_view(id) is .Some(expr) && expr.kind is .Ident(name) && !name.starts_with(".") {
+        return name.clone()
+    }
+    fail macro_error(span, "expected a simple identifier")
+}
+
+priv fn block_index(ast: Ast, id: ExprId, span: Span) -> i64 fails { ParseError } {
+    if ast.get_view(id) is .Some(expr) && expr.kind is .Literal(.Int(n)) && n >= 0 { return n }
+    fail macro_error(span, "expected a non-negative integer index")
+}
+
+priv fn emit(mut ast: Ast, span: Span, move function: str, move args: Vec<ExprId>) -> ExprId {
+    ast.add(span, .Call { target: .None, function: move function, args: move args })
+}
+
+priv fn bind_expr(mut ast: Ast, span: Span, move name: str, init: ExprId, result: ExprId) -> ExprId {
+    let empty = ast.add(span, .List { elements: [], optional_indices: [] })
+    let stop = ast.add(span, .Literal(.Bool(false)))
+    let step = ast.add(span, .Ident(name.clone()))
+    ast.add(span, .Comprehension {
+        iter_var: "@unused", iter_var2: "", iter_range: empty,
+        accu_var: move name, accu_init: init, loop_condition: stop, loop_step: step, result,
+    })
+}
+
+priv fn optional_map(mut ast: Ast, span: Span, target: ExprId, args: [ExprId], flat: bool) -> ExprId fails { ParseError } {
+    let name = variable(ast, args[0], span)?
+    let opt = ast.add(span, .Ident("@optional"))
+    let present = ast.add(span, .Call { target: .Some(opt), function: "hasValue", args: [] })
+    let value = ast.add(span, .Call { target: .Some(opt), function: "value", args: [] })
+    let body = if flat { args[1] } else { emit(mut ast, span, "optional.of", [args[1]]) }
+    let yes = bind_expr(mut ast, span, move name, value, body)
+    let no = emit(mut ast, span, "optional.none", [])
+    let result = emit(mut ast, span, "_?_:_", [present, yes, no])
+    bind_expr(mut ast, span, "@optional", target, result)
+}
+
+priv fn expand_macro(mut ast: Ast, options: ParseOptions, span: Span, receiver: Option<ExprId>,
+                     name: str, args: [ExprId]) -> Option<ExprId> fails { ParseError } {
+    let n = args.len()
+    let .Some(target) = receiver else {
+        if options.standard_macros && name == "has" && n == 1 {
+            if ast.get_view(args[0]) is .Some(e) && e.kind is .Select { operand, field, test_only } && !test_only {
+                let kind = ExprKind.Select { operand, field: field.clone(), test_only: true }
+                return .Some(ast.add(span, move kind))
+            }
+            fail macro_error(span, "has requires a field selection")
+        }
+        return .None
+    }
+    if ast.get_view(target) is .Some(e) && e.kind is .Ident("cel") {
+        if options.bindings && name == "bind" && n == 3 {
+            let var_name = variable(ast, args[0], span)?
+            return .Some(bind_expr(mut ast, span, move var_name, args[1], args[2]))
+        }
+        // The conformance block extension uses a global cel.block call with
+        // lazy slots. Each slot is visible to later slots and to the result.
+        if options.block {
+            if name == "block" && n == 2 {
+                if !(ast.get_view(args[0]) is .Some(list) && list.kind is .List { .. }) {
+                    fail macro_error(span, "cel.block requires a list literal")
+                }
+                return .Some(emit(mut ast, span, "cel.block", [args[0], args[1]]))
+            }
+            if name == "index" && n == 1 {
+                let index = block_index(ast, args[0], span)?
+                return .Some(ast.add(span, .Ident("@index$index")))
+            }
+            if (name == "iterVar" || name == "accuVar") && n == 2 {
+                let i = block_index(ast, args[0], span)?
+                let j = block_index(ast, args[1], span)?
+                return .Some(ast.add(span, .Ident(if name == "iterVar" { "@it:$i:$j" } else { "@ac:$i:$j" })))
+            }
+        }
+    }
+    if options.optional_macros && n == 2 && (name == "optMap" || name == "optFlatMap") {
+        return .Some(optional_map(mut ast, span, target, args, name == "optFlatMap")?)
+    }
+    let quantifier = name is "all" | "exists" | "exists_one" | "existsOne"
+    let one = options.standard_macros && ((n == 2 && (quantifier || name == "filter" || name == "map")) ||
+              (n == 3 && name == "map"))
+    let two = options.macros2 && ((n == 3 && quantifier) ||
+              ((n == 3 || n == 4) && name is "transformList" | "transformMap" | "transformMapEntry"))
+    if !one && !two { return .None }
+    let iter_var = variable(ast, args[0], span)?
+    let iter_var2 = if two { variable(ast, args[1], span)? } else { "" }
+    if iter_var == iter_var2 { fail macro_error(span, "duplicate iteration variable") }
+    let accu = ast.add(span, .Ident("@result"))
+    let body = args[n - 1]
+    let (init, condition, step, result) = if name == "all" || name == "exists" {
+        let all = name == "all"
+        let init = ast.add(span, .Literal(.Bool(all)))
+        let keep = if all { accu } else { emit(mut ast, span, "!_", [accu]) }
+        let cond = emit(mut ast, span, "@not_strictly_false", [keep])
+        let step = emit(mut ast, span, if all { "_&&_" } else { "_||_" }, [accu, body])
+        (init, cond, step, accu)
+    } else if quantifier {
+        let zero = ast.add(span, .Literal(.Int(0)))
+        let yes = ast.add(span, .Literal(.Bool(true)))
+        let unit = ast.add(span, .Literal(.Int(1)))
+        let inc = emit(mut ast, span, "_+_", [accu, unit])
+        let step = emit(mut ast, span, "_?_:_", [body, inc, accu])
+        let exactly_one = emit(mut ast, span, "_==_", [accu, unit])
+        (zero, yes, step, exactly_one)
+    } else {
+        let yes = ast.add(span, .Literal(.Bool(true)))
+        let (init, update) = if name == "transformMap" || name == "transformMapEntry" {
+            let empty = ast.add(span, .Map { entries: [], optional_indices: [] })
+            let insert: Vec<ExprId> = if name == "transformMap" { [accu, args[0], body] } else { [accu, body] }
+            (empty, emit(mut ast, span, "cel.@mapInsert", move insert))
+        } else {
+            let empty = ast.add(span, .List { elements: [], optional_indices: [] })
+            let elem = if name == "filter" { args[0] } else { body }
+            let singleton = ast.add(span, .List { elements: [elem], optional_indices: [] })
+            (empty, emit(mut ast, span, "_+_", [accu, singleton]))
+        }
+        let at: u64 = if two { 2 } else { 1 }
+        let step = if name == "filter" || n == at + 2 {
+            emit(mut ast, span, "_?_:_", [args[at], update, accu])
+        } else { update }
+        (init, yes, step, accu)
+    }
+    .Some(ast.add(span, .Comprehension {
+        iter_var: move iter_var, iter_var2: move iter_var2, iter_range: target,
+        accu_var: "@result", accu_init: init, loop_condition: condition, loop_step: step, result,
+    }))
+}

@@ -4,6 +4,7 @@ Package {
     toolchain: "0.0.26"
     src: "src"
     caps: []
+    test_caps: [.Fs]
     deps: [
         Dep { name: "regex", source: .Blood, caps: [] }
     ]

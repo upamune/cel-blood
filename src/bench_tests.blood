@@ -11,3 +11,12 @@ pub fn bench_numeric_compare(mut b: std.perf.Bencher) -> u64 {
     }
     total
 }
+
+pub fn bench_parse(mut b: std.perf.Bencher) -> u64 {
+    let total: u64 = 0
+    while b.step() {
+        let parsed = try parse("request.items.filter(x, x.enabled).map(x, x.price * 2).all(p, p < 100)")
+        if parsed is .Ok(tree) { total = total.wrapping_add(tree.ast.len()) }
+    }
+    total
+}

@@ -1,0 +1,59 @@
+namespace cel
+
+test "lexer tokens and half-open byte spans" {
+    let input = " \t// 🐈\rstill comment\nx if `a-b` true false null in 1 2u .5 'a' b'b' ? : || && == != < <= > >= + - * / % ! . .? [ [? ] ( ) { } ,"
+    let expected: Vec<TokenKind> = [
+        .Ident, .Reserved, .Escaped, .True, .False, .Null, .In,
+        .Int, .Uint, .Double, .String, .Bytes, .Question, .Colon, .Or, .And, .Eq, .Ne,
+        .Lt, .Le, .Gt, .Ge, .Plus, .Minus, .Star, .Slash, .Percent, .Bang, .Dot,
+        .OptionalDot, .LBracket, .OptionalBracket, .RBracket, .LParen, .RParen, .LBrace, .RBrace, .Comma,
+    ]
+    let offset: u64 = 0
+    for kind in expected {
+        let tok = next_token(input, offset)?
+        assert tok.kind == kind
+        assert tok.span.start == if offset == 0 { input.find("x")? } else { offset + 1 }
+        assert tok.span.end > tok.span.start
+        offset = tok.span.end
+    }
+    let eof = next_token(input, offset)?
+    assert eof.kind == .Eof
+    assert eof.span == Span { start: input.len(), end: input.len() }
+    let text = next_token(" '🐈'=", 0)?
+    assert text.span == Span { start: 1, end: 7 }
+    let bad = try next_token(" '🐈'=", 7)
+    assert bad is .Err(e) && e.span == Span { start: 7, end: 8 }
+}
+
+test "strings decode Unicode scalars and bytes preserve octets" {
+    let s = next_token(r#"'\\\'\"\?\`\a\b\f\n\r\t\v\xff\X4A\377\u270c\U0001F431'"#, 0)?
+    let .String(text) = s.literal else {
+        std.r#test.fail_msg("expected a string literal")
+        return
+    }
+    let data = std.bytes.of_str(text)
+    let controls: Vec<u8> = [92, 39, 34, 63, 96, 7, 8, 12, 10, 13, 9, 11]
+    assert data.slice(0, controls.len()) == controls
+    assert text[controls.len()..text.len()] == "ÿJÿ✌🐱"
+    let b = next_token(r#"B"\000\377\xff\X4Aÿ""#, 0)?
+    let expected: Vec<u8> = [0, 255, 255, 74, 195, 191]
+    assert b.literal is .Bytes(raw) && raw == expected
+    let multi = next_token("'''one\r\ntwo\rthree\\r\\n'''", 0)?
+    assert multi.literal is .String("one\ntwo\nthree\r\n")
+    let raw = next_token("R\"\"\"\\r\r\n\\xFF\"\"\"", 0)?
+    assert raw.literal is .String("\\r\n\\xFF")
+    for prefix in ["br", "bR", "Br", "BR", "rb", "rB", "Rb", "RB"] {
+        let token = next_token("$prefix'\\xFF'", 0)?
+        assert token.literal is .Bytes(bs) && bs == std.bytes.of_str("\\xFF")
+    }
+}
+
+test "invalid escapes malformed numbers and truncated literals fail" {
+    for input in ["'\\uD800'", "'\\udfff'", "'\\U00110000'", "'\\UFFFFFFFF'", "'\\400'",
+                  "'\\777'", "'\\38'", "'\\1'", "'\\x0g'", "'\\x1", "'\\'", "'\\z'",
+                  "b'\\u0000'", "b'\\U00000041'", "'abc", "r'''", "b'line\nbreak'", "``", "`bad!`",
+                  "0x", "1e-", "2E", "1e400", "18446744073709551616u", "0x10000000000000000",
+                  "|", "&", "=", "@", "🔥"] {
+        assert (try next_token(input, 0)).is_err()
+    }
+}

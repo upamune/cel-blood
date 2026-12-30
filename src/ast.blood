@@ -8,16 +8,19 @@ pub enum Literal {
     Null, Bool(bool), Int(i64), Uint(u64), Double(f64), String(str), Bytes(Vec<u8>),
 }
 
+/// Aggregate optional_indices are sorted zero-based offsets into the
+/// corresponding elements, entries, or fields. An empty iter_var2 denotes
+/// a one-variable comprehension.
 pub enum ExprKind {
     Literal(Literal),
     Ident(str),
     Select { operand: ExprId, field: str, test_only: bool },
     Call { target: Option<ExprId>, function: str, args: Vec<ExprId> },
-    List { elements: Vec<ExprId> },
-    Map { entries: Vec<(ExprId, ExprId)> },
-    Struct { type_name: str, fields: Vec<(str, ExprId)> },
+    List { elements: Vec<ExprId>, optional_indices: Vec<u64> },
+    Map { entries: Vec<(ExprId, ExprId)>, optional_indices: Vec<u64> },
+    Struct { type_name: str, fields: Vec<(str, ExprId)>, optional_indices: Vec<u64> },
     Comprehension {
-        iter_var: str, iter_range: ExprId,
+        iter_var: str, iter_var2: str, iter_range: ExprId,
         accu_var: str, accu_init: ExprId,
         loop_condition: ExprId, loop_step: ExprId, result: ExprId,
     },
@@ -92,6 +95,23 @@ priv fn infix(name: str) -> Option<str> {
     }
 }
 
+priv fn append_field(field: str, mut out: str) {
+    let plain = !field.is_empty() && first_ident(field.byte(0)) && word_kind(field) is .Ident | .Reserved
+    for i in 0..field.len() {
+        if !first_ident(field.byte(i)) && !digit(field.byte(i)) { plain = false }
+    }
+    if plain { out.push(field) } else { out.push("`$field`") }
+}
+
+// Aggregate indices are zero-based and sorted in source order.
+priv fn append_marker(indices: [u64], mut cursor: u64, i: u64, mut out: str) {
+    if i != 0 { out.push(", ") }
+    if cursor < indices.len() && indices[cursor] == i {
+        out.push("?")
+        cursor += 1
+    }
+}
+
 priv fn append_call(ast: Ast, target: Option<ExprId>, name: str, args: [ExprId],
                     depth: u64, mut remaining: u64, mut out: str) fails { FormatError } {
     if target is .Some(id) {
@@ -102,9 +122,17 @@ priv fn append_call(ast: Ast, target: Option<ExprId>, name: str, args: [ExprId],
         append_expr(ast, args[0], depth, mut remaining, mut out)?
         out.push(")")
         return
-    } else if args.len() == 2 && name == "_[_]" {
+    } else if args.len() == 2 && name == "_?._" {
+        let .Some(node) = ast.get_view(args[1]) else { fail .InvalidId(args[1]) }
+        if node.kind is .Literal(.String(field)) {
+            append_expr(ast, args[0], depth, mut remaining, mut out)?
+            out.push(".?")
+            append_field(field, mut out)
+            return
+        }
+    } else if args.len() == 2 && (name == "_[_]" || name == "_[?_]") {
         append_expr(ast, args[0], depth, mut remaining, mut out)?
-        out.push("[")
+        out.push(if name == "_[_]" { "[" } else { "[?" })
         append_expr(ast, args[1], depth, mut remaining, mut out)?
         out.push("]")
         return
@@ -144,38 +172,46 @@ priv fn append_expr(ast: Ast, id: ExprId, depth: u64, mut remaining: u64, mut ou
         .Select { operand, field, test_only } => {
             if test_only { out.push("has(") }
             append_expr(ast, operand, next, mut remaining, mut out)?
-            out.push(".$field")
+            out.push(".")
+            append_field(field, mut out)
             if test_only { out.push(")") }
         },
         .Call { target, function, args } => append_call(ast, target, function, args, next, mut remaining, mut out)?,
-        .List(elements) => {
+        .List { elements, optional_indices } => {
             out.push("[")
-            append_args(ast, elements, next, mut remaining, mut out)?
+            let cursor: u64 = 0
+            for i in 0..elements.len() {
+                append_marker(optional_indices, mut cursor, i, mut out)
+                append_expr(ast, elements[i], next, mut remaining, mut out)?
+            }
             out.push("]")
         },
-        .Map(entries) => {
+        .Map { entries, optional_indices } => {
+            let cursor: u64 = 0
             out.push("{")
             for i in 0..entries.len() {
-                if i != 0 { out.push(", ") }
+                append_marker(optional_indices, mut cursor, i, mut out)
                 append_expr(ast, entries[i].0, next, mut remaining, mut out)?
                 out.push(": ")
                 append_expr(ast, entries[i].1, next, mut remaining, mut out)?
             }
             out.push("}")
         },
-        .Struct { type_name, fields } => {
+        .Struct { type_name, fields, optional_indices } => {
+            let cursor: u64 = 0
             out.push(type_name)
             out.push("{")
             for i in 0..fields.len() {
-                if i != 0 { out.push(", ") }
-                out.push(fields[i].0)
+                append_marker(optional_indices, mut cursor, i, mut out)
+                append_field(fields[i].0, mut out)
                 out.push(": ")
                 append_expr(ast, fields[i].1, next, mut remaining, mut out)?
             }
             out.push("}")
         },
-        .Comprehension { iter_var, iter_range, accu_var, accu_init, loop_condition, loop_step, result } => {
+        .Comprehension { iter_var, iter_var2, iter_range, accu_var, accu_init, loop_condition, loop_step, result } => {
             out.push("@comprehension($iter_var, ")
+            if !iter_var2.is_empty() { out.push("$iter_var2, ") }
             append_expr(ast, iter_range, next, mut remaining, mut out)?
             out.push(", $accu_var, ")
             append_args(ast, [accu_init, loop_condition, loop_step, result], next, mut remaining, mut out)?

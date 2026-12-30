@@ -1,0 +1,338 @@
+namespace cel
+
+/// All extensions are enabled by default. Depth counts nested syntax and
+/// operator chains. Even callers raising it are bounded by the stack ceiling.
+@derive(Copy)
+pub struct ParseOptions {
+    max_depth: u64 = 64,
+    max_source_bytes: u64 = 1_000_000,
+    optional_syntax: bool = true,
+    standard_macros: bool = true,
+    macros2: bool = true,
+    bindings: bool = true,
+    block: bool = true,
+    optional_macros: bool = true,
+}
+
+/// Traverse from root. Macro expansion may leave syntax-only arguments in
+/// the arena, and multiple generated edges can refer to the same ExprId.
+pub struct ParsedExpr { ast: Ast, root: ExprId }
+
+pub fn parse(source: str) -> ParsedExpr fails { ParseError } {
+    parse_with_options(source, .{})?
+}
+
+priv fn check_size(size: u64, options: ParseOptions) fails { ParseError } {
+    if size > options.max_source_bytes {
+        fail ParseError { span: .{ start: 0, end: size }, kind: .SizeLimit(options.max_source_bytes) }
+    }
+}
+
+/// Validate UTF-8 after enforcing the source limit, before lexing.
+pub fn parse_bytes(source: [u8], options: ParseOptions) -> ParsedExpr fails { ParseError } {
+    check_size(source.len(), options)?
+    let text = std.text.from_utf8_slice(source) catch {
+        std.Malformed { at } => fail ParseError {
+            span: .{ start: at, end: if at < source.len() { at + 1 } else { at } },
+            kind: .Syntax("invalid UTF-8"),
+        },
+    }
+    parse_with_options(text, options)?
+}
+
+pub fn parse_with_options(source: str, options: ParseOptions) -> ParsedExpr fails { ParseError } {
+    check_size(source.len(), options)?
+    let p = Parser { source, options, token: next_token(source, 0)?, ast: Ast.new() }
+    let root = p.expression(0, 0)?
+    if p.token.kind != .Eof { fail p.syntax("unexpected trailing token") }
+    ParsedExpr { ast: move p.ast, root }
+}
+
+priv struct Parser {
+    source: view str, options: ParseOptions, token: Token,
+    end: u64 = 0, ast: Ast,
+}
+
+priv fn Parser.syntax(p: Parser, move message: str) -> ParseError {
+    ParseError { span: p.token.span, kind: .Syntax(move message) }
+}
+
+priv fn Parser.guard_depth(p: Parser, depth: u64) fails { ParseError } {
+    let limit = std.num.min(p.options.max_depth, 128u64)
+    if depth > limit { fail ParseError { span: p.token.span, kind: .DepthLimit(limit) } }
+}
+
+priv fn Parser.advance(mut p: Parser) fails { ParseError } {
+    p.end = p.token.span.end
+    p.token = next_token(p.source, p.end)?
+}
+
+priv fn Parser.take(mut p: Parser, kind: TokenKind) -> bool fails { ParseError } {
+    if p.token.kind != kind { return false }
+    p.advance()?
+    true
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokenKind) fails { ParseError } {
+    if !p.take(kind)? { fail p.syntax("expected $kind") }
+}
+
+priv fn Parser.add(mut p: Parser, start: u64, move kind: ExprKind) -> ExprId {
+    p.ast.add(.{ start, end: p.end }, move kind)
+}
+
+priv fn Parser.operator(mut p: Parser, start: u64, move function: str, move args: Vec<ExprId>) -> ExprId {
+    p.add(start, .Call { target: .None, function: move function, args: move args })
+}
+
+priv fn binary(kind: TokenKind) -> (u64, str) {
+    match kind {
+        .Or => (1, "_||_"), .And => (2, "_&&_"),
+        .Eq => (3, "_==_"), .Ne => (3, "_!=_"), .In => (3, "@in"),
+        .Lt => (3, "_<_"), .Gt => (3, "_>_"), .Le => (3, "_<=_"), .Ge => (3, "_>=_"),
+        .Plus => (4, "_+_"), .Minus => (4, "_-_"),
+        .Star => (5, "_*_"), .Slash => (5, "_/_"), .Percent => (5, "_%_"),
+        _ => (0, ""),
+    }
+}
+
+// Precedence climbing. The middle operand of ?: is ConditionalOr, while
+// the last operand admits another unparenthesized conditional.
+priv fn Parser.expression(mut p: Parser, minimum: u64, depth: u64) -> ExprId fails { ParseError } {
+    p.guard_depth(depth)?
+    let start = p.token.span.start
+    let left = p.unary(depth)?
+    let chain = depth
+    loop {
+        let (power, function) = binary(p.token.kind)
+        if power == 0 || power < minimum { break }
+        chain += 1
+        p.guard_depth(chain)?
+        p.advance()?
+        let right = p.expression(power + 1, depth + 1)?
+        left = p.operator(start, move function, [left, right])
+    }
+    if minimum == 0 && p.take(.Question)? {
+        let yes = p.expression(1, depth + 1)?
+        p.expect(.Colon)?
+        let no = p.expression(0, depth + 1)?
+        left = p.operator(start, "_?_:_", [left, yes, no])
+    }
+    left
+}
+
+priv fn Parser.unary(mut p: Parser, depth: u64) -> ExprId fails { ParseError } {
+    let start = p.token.span.start
+    let prefix = p.token.kind
+    let count: u64 = 0
+    let last = start
+    if prefix is .Minus | .Bang {
+        while p.token.kind == prefix {
+            last = p.token.span.start
+            count += 1
+            p.guard_depth(depth + count)?
+            p.advance()?
+        }
+    }
+    let negative = prefix == .Minus && p.token.kind is .Int | .Double
+    if negative {
+        count -= 1
+    } else if prefix == .Bang && p.token.kind == .Minus {
+        // A signed numeric literal is a Member, including after '!'. A mix
+        // of unary operators on a nonliteral requires parentheses.
+        last = p.token.span.start
+        p.advance()?
+        if !(p.token.kind is .Int | .Double) { fail p.syntax("expected signed literal") }
+        negative = true
+    }
+    let base = if negative { last } else { p.token.span.start }
+    let item = p.primary(depth + count, negative, base)?
+    let result = p.postfix(item, base, depth + count)?
+    if count % 2 == 1 {
+        result = p.operator(start, if prefix == .Bang { "!_" } else { "-_" }, [result])
+    }
+    result
+}
+
+priv fn Parser.primary(mut p: Parser, depth: u64, negative: bool, start: u64) -> ExprId fails { ParseError } {
+    let span = p.token.span
+    let lit: Literal = match p.token.kind {
+        .Null => .Null, .True => .Bool(true), .False => .Bool(false),
+        .Int => {
+            let n = p.token.magnitude
+            if negative && n == 9223372036854775808 { .Int(std.i64.MIN) }
+            else if n > std.i64.MAX.to_u64() {
+                fail ParseError { span: .{ start, end: span.end }, kind: .InvalidLiteral("int out of range") }
+            } else { .Int(if negative { -n.to_i64() } else { n.to_i64() }) }
+        },
+        .Uint => .Uint(p.token.magnitude),
+        .Double if negative => {
+            let .Double(d) = p.token.literal else { fail p.syntax("expected double") }
+            .Double(-d)
+        },
+        .Double | .Bytes | .String => std.mem.replace(mut p.token.literal, .Null),
+        .LParen => {
+            p.advance()?
+            let inner = p.expression(0, depth + 1)?
+            p.expect(.RParen)?
+            return inner
+        },
+        .LBracket | .OptionalBracket => return p.list(depth)?,
+        .LBrace => return p.aggregate(start, "", depth)?,
+        .Ident | .Dot => return p.named(start, depth)?,
+        .Reserved => fail p.syntax("reserved identifier"),
+        _ => fail p.syntax("expected expression"),
+    }
+    p.advance()?
+    p.add(start, .Literal(move lit))
+}
+
+priv fn Parser.name(mut p: Parser, field: bool) -> str fails { ParseError } {
+    let span = p.token.span
+    let escaped = p.token.kind == .Escaped
+    if p.token.kind != .Ident && !(field && (escaped || p.token.kind == .Reserved)) {
+        fail p.syntax("expected identifier")
+    }
+    let name = if escaped { p.source[span.start + 1..span.end - 1].clone() }
+               else { p.source[span.start..span.end].clone() }
+    p.advance()?
+    name
+}
+
+// Delay building a chain of selects until we can distinguish a qualified
+// message literal from a value or a receiver call.
+priv fn Parser.named(mut p: Parser, start: u64, depth: u64) -> ExprId fails { ParseError } {
+    let absolute = p.take(.Dot)?
+    let name = p.name(false)?
+    if absolute { name = ".$name" }
+    if p.token.kind == .LParen { return p.call(start, .None, move name, depth)? }
+    let parts: Vec<(str, u64)> = []
+    let first_end = p.end
+    while p.token.kind == .Dot {
+        let next = next_token(p.source, p.token.span.end)?
+        if !(next.kind is .Ident | .Reserved) { break }
+        p.guard_depth(depth + parts.len() + 1)?
+        p.advance()?
+        let field = p.name(true)?
+        parts.push((move field, p.end))
+        if p.token.kind == .LParen { break }
+    }
+    if p.token.kind == .LBrace {
+        for part in parts {
+            name.push(".")
+            name.push(part.0)
+        }
+        return p.aggregate(start, move name, depth)?
+    }
+    let id = p.ast.add(.{ start, end: first_end }, .Ident(move name))
+    for i in 0..parts.len() {
+        if i + 1 == parts.len() && p.token.kind == .LParen {
+            return p.call(start, .Some(id), parts[i].0.clone(), depth)?
+        }
+        id = p.ast.add(.{ start, end: parts[i].1 }, .Select {
+            operand: id, field: parts[i].0.clone(), test_only: false,
+        })
+    }
+    id
+}
+
+// An entry marker must be a standalone '?'. In [[?x]], the inner
+// OptionalBracket starts a nested list rather than marking the outer entry.
+priv fn Parser.marker(mut p: Parser) -> bool fails { ParseError } {
+    if p.token.kind != .Question { return false }
+    if !p.options.optional_syntax { fail p.syntax("optional syntax disabled") }
+    p.advance()?
+    true
+}
+
+// Consume a dot or opening bracket, including an optional adjacent '?'.
+priv fn Parser.opener(mut p: Parser) -> bool fails { ParseError } {
+    let combined = p.token.kind is .OptionalDot | .OptionalBracket
+    if combined && !p.options.optional_syntax { fail p.syntax("optional syntax disabled") }
+    p.advance()?
+    combined || p.marker()?
+}
+
+priv fn Parser.postfix(mut p: Parser, base: ExprId, start: u64, depth: u64) -> ExprId fails { ParseError } {
+    let id = base
+    let chain = depth
+    while p.token.kind is .Dot | .OptionalDot | .LBracket | .OptionalBracket {
+        chain += 1
+        p.guard_depth(chain)?
+        let kind = p.token.kind
+        let optional = p.opener()?
+        if kind is .LBracket | .OptionalBracket {
+            let key = p.expression(0, depth + 1)?
+            p.expect(.RBracket)?
+            id = p.operator(start, if optional { "_[?_]" } else { "_[_]" }, [id, key])
+        } else {
+            let span = p.token.span
+            let escaped = p.token.kind == .Escaped
+            let field = p.name(true)?
+            if optional {
+                let key = p.ast.add(span, .Literal(.String(move field)))
+                id = p.operator(start, "_?._", [id, key])
+            } else if !escaped && p.token.kind == .LParen {
+                id = p.call(start, .Some(id), move field, depth)?
+            } else {
+                id = p.add(start, .Select { operand: id, field: move field, test_only: false })
+            }
+        }
+    }
+    id
+}
+
+priv fn Parser.call(mut p: Parser, start: u64, target: Option<ExprId>, move function: str,
+                    depth: u64) -> ExprId fails { ParseError } {
+    p.expect(.LParen)?
+    let args: Vec<ExprId> = []
+    while p.token.kind != .RParen {
+        args.push(p.expression(0, depth + 1)?)
+        if !p.take(.Comma)? { break }
+    }
+    p.expect(.RParen)?
+    let span = Span { start, end: p.end }
+    if expand_macro(mut p.ast, p.options, span, target, function, args)? is .Some(id) { return id }
+    p.ast.add(span, .Call { target, function: move function, args: move args })
+}
+
+priv fn Parser.list(mut p: Parser, depth: u64) -> ExprId fails { ParseError } {
+    let start = p.token.span.start
+    let first = p.opener()?
+    let elements: Vec<ExprId> = []
+    let optional_indices: Vec<u64> = []
+    while first || p.token.kind != .RBracket {
+        if first || p.marker()? { optional_indices.push(elements.len()) }
+        first = false
+        elements.push(p.expression(0, depth + 1)?)
+        if !p.take(.Comma)? { break }
+    }
+    p.expect(.RBracket)?
+    p.add(start, .List { elements: move elements, optional_indices: move optional_indices })
+}
+
+priv fn Parser.aggregate(mut p: Parser, start: u64, move type_name: str, depth: u64) -> ExprId fails { ParseError } {
+    p.expect(.LBrace)?
+    let entries: Vec<(ExprId, ExprId)> = []
+    let fields: Vec<(str, ExprId)> = []
+    let optional_indices: Vec<u64> = []
+    while p.token.kind != .RBrace {
+        if p.marker()? { optional_indices.push(entries.len() + fields.len()) }
+        if type_name.is_empty() {
+            let key = p.expression(0, depth + 1)?
+            p.expect(.Colon)?
+            entries.push((key, p.expression(0, depth + 1)?))
+        } else {
+            let field = p.name(true)?
+            p.expect(.Colon)?
+            fields.push((move field, p.expression(0, depth + 1)?))
+        }
+        if !p.take(.Comma)? { break }
+    }
+    p.expect(.RBrace)?
+    if type_name.is_empty() {
+        p.add(start, .Map { entries: move entries, optional_indices: move optional_indices })
+    } else {
+        p.add(start, .Struct { type_name: move type_name, fields: move fields, optional_indices: move optional_indices })
+    }
+}

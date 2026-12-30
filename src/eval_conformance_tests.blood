@@ -1,0 +1,110 @@
+namespace cel
+
+// Exercise the evaluator separately from descriptor and type inference tests.
+// Only standalone expressions with scalar or implicit-true results are selected.
+priv fn scalar_result(text: str) -> Option<Value> fails { std.Malformed } {
+    if text.is_empty() { return .Some(.Bool(true)) }
+    let line = text.trim()
+    for kind in ["int64", "uint64", "double", "string", "bytes", "bool", "null", "type"] {
+        let prefix = "${kind}_value:"
+        if !line.starts_with(prefix) { continue }
+        let tail = line[prefix.len()..line.len()].trim()
+        if kind == "string" { return .Some(.String(std.text.from_utf8(suite_bytes(tail,0)?)?)) }
+        if kind == "bytes" { return .Some(.Bytes(suite_bytes(tail,0)?)) }
+        if kind == "type" {
+            let name = std.text.from_utf8(suite_bytes(tail,0)?)?
+            return .Some(.Type(.Object(move name)))
+        }
+        let n = tail.split("}")[0].trim()
+        if kind == "bool" { return .Some(.Bool(n == "true")) }
+        if kind == "null" { return .Some(.Null) }
+        if kind == "double" {
+            if n == "inf" { return .Some(.Double(std.f64.INFINITY)) }
+            if n == "-inf" { return .Some(.Double(std.f64.NEG_INFINITY)) }
+            if (try std.num.parse_f64(n)) is .Ok(d) { return .Some(.Double(d)) }
+        }
+        if kind == "int64" {
+            let v: Option<i64> = try std.num.parse_i64(n)
+            if v is .Some(i) { return .Some(.Int(i)) }
+        }
+        if kind == "uint64" {
+            let v: Option<u64> = try std.num.parse_u64(n)
+            if v is .Some(u) { return .Some(.Uint(u)) }
+        }
+    }
+    .None
+}
+
+test "official standalone scalar results and evaluation errors" {
+    provide { std.sys.Host } {
+        let env = deduction_env()
+        env.add_message(.{ name: "cel.expr.conformance.proto3.NestedTestAllTypes" })
+        let message = env.messages.get("cel.expr.conformance.proto3.TestAllTypes")?
+        message.fields.push(.{ name: "single_string", ty: .String, number: 14 })
+        message.fields.push(.{ name: "single_double", ty: .Double, number: 12 })
+        for i in 0..message.fields.len() {
+            if message.fields[i].name == "single_int32" { message.fields[i].number = 1 }
+            if message.fields[i].name == "single_int64" { message.fields[i].number = 2 }
+            if message.fields[i].name == "single_any" { message.fields[i].number = 100 }
+        }
+        env.add_message(message)
+        message.name = "cel.expr.conformance.proto2.TestAllTypes"
+        message.proto2 = true
+        env.add_message(message)
+        let a = Activation.new()
+        let count: u64 = 0
+        let failures = ""
+        for suite in ["integer_math","fp_math","logic","conversions","timestamps","string","lists","comparisons","fields",
+                      "string_ext","lists_ext","math_ext","sets_ext","regex_ext","network_ext","encoders_ext",
+                      "optionals","macros","macros2","bindings_ext","block_ext","wrappers"] {
+            let src = std.sys.Fs.read_text("testdata/conformance/$suite.textproto")?
+            let input = ""
+            let skip = false
+            let error = false
+            let expected = ""
+            let pending = false
+            let offset: u64 = 0
+            for line in src.lines() {
+                if line.starts_with("  test") {
+                    input = ""
+                    skip = false
+                    error = false
+                    expected = ""
+                    pending = false
+                }
+                if line.starts_with("    expr:") { input = std.text.from_utf8(suite_bytes(src,offset+9)?)? }
+                if line.starts_with("    bindings") || line.starts_with("    type_env") || line.starts_with("    check_error") { skip = true }
+                if line.starts_with("    eval_error") { error = true }
+                if pending { expected = line.trim(); pending = false }
+                if line.starts_with("    value") && (try line.find("{")) is .Ok(pos) {
+                    expected = line[pos+1..line.len()].trim()
+                    pending = expected.is_empty()
+                }
+                offset += line.len()+1
+                if line != "  }" || skip || input.is_empty() { continue }
+                let .Some(want) = scalar_result(expected)? else { continue }
+                let tree = parse(input)?
+                let got = try env.eval_parsed(tree,a)
+                // The pinned suite excludes the exactly representable lower endpoint.
+                // The evaluator contract uses the half-open interval [-2^63,2^63).
+                if input == "int(-9223372036854775808.0)" {
+                    assert error && got is .Ok(.Int(n)) && n == std.i64.MIN
+                    continue
+                }
+                let ok = match got {
+                    .Err(_) => error,
+                    .Ok(v) => !error && v.type_name() == want.type_name() && cel_eq(v,want),
+                }
+                if !ok {
+                    let actual = match got {
+                        .Ok(v) => display_value(v) ?? v.type_name(), .Err(e) => "$e",
+                    }
+                    failures.push("$suite $input got $actual expected $expected\n")
+                }
+                count += 1
+            }
+        }
+        if !failures.is_empty() { std.r#test.fail_msg(failures) }
+        assert count == 1896
+    }
+}

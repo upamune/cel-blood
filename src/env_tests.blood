@@ -19,7 +19,7 @@ test "environment resolution and extension configuration" {
 
 test "registered well known schemas, type names and nullable primitives" {
     let env = Env.standard()
-    assert env.messages.len() == 15
+    assert env.messages.len() == 17
     assert env.enums.contains("google.protobuf.NullValue")
     assert message_type("google.protobuf.Struct") == map_of(.String, .Dyn)
     assert message_type("google.protobuf.ListValue") == list_of(.Dyn)

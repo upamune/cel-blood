@@ -26,6 +26,17 @@ priv fn suite_bytes(s: str, start: u64) -> Vec<u8> fails { std.Malformed } {
             if i == s.len() { fail std.Malformed { at: i } }
             let code = s.byte(i)
             i += 1
+            if code >= 48 && code <= 55 {
+                let octet = (code - 48).to_u64()
+                for _ in 0..2 {
+                    if i == s.len() || s.byte(i) < 48 || s.byte(i) > 55 { break }
+                    octet = octet*8 + (s.byte(i)-48).to_u64()
+                    i += 1
+                }
+                if octet > 255 { fail std.Malformed { at: i } }
+                out.push_byte(octet.to_u8())
+                continue
+            }
             if code is 'x' | 'u' | 'U' {
                 let width: u64 = if code == 'x' { 2 } else if code == 'u' { 4 } else { 8 }
                 let value: u64 = 0

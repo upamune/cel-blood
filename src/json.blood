@@ -1,0 +1,91 @@
+namespace cel
+
+/// JSON integers prefer Int, then Uint. Reject duplicate object names and
+/// numbers outside the finite JSON number domain supported by this runtime.
+pub fn Value.from_json(s: str) -> Value fails { EvalError } {
+    let .Ok(doc) = try std.json.decode_value_bytes(s, 128) else { fail EvalError { kind: .InvalidArgument("invalid JSON") } }
+    read_json(doc)?
+}
+
+priv fn read_json(doc: std.json.Value) -> Value fails { EvalError } {
+    match doc {
+        .Null => .Null, .Bool { value } => .Bool(value), .Str { value } => .String(value.clone()),
+        .Number { .. } => {
+            if doc.as_i64() is .Some(i) { return .Int(i) }
+            if doc.as_u64() is .Some(u) { return .Uint(u) }
+            if doc.as_f64() is .Some(d) { return .Double(d) }
+            fail EvalError { kind: .InvalidArgument("JSON number out of range") }
+        },
+        .List { items } => {
+            let xs: Vec<Value> = []
+            for i in 0..items.len() { xs.push(read_json(items[i])?) }
+            .List(move xs)
+        },
+        .Object { keys, values } => {
+            let m: Map<MapKey,Value> = Map.new()
+            for i in 0..keys.len() {
+                let k = MapKey.String(keys[i].clone())
+                if m.contains(k) { fail EvalError { kind: .DuplicateKey } }
+                m.insert(move k,read_json(values[i])?)
+            }
+            .Map(move m)
+        },
+    }
+}
+
+pub fn Value.to_json(v: Value) -> str fails { EvalError } {
+    let out = ""
+    write_json(v,mut out,0)?
+    move out
+}
+
+priv fn write_json(v: Value, mut out: str, depth: u64) fails { EvalError } {
+    if depth > 128 { fail EvalError { kind: .DepthLimit(128) } }
+    match v {
+        .Null => out.push("null"), .Bool(b) => out.push("$b"),
+        .Int(i) => out.push("$i"), .Uint(u) => out.push("$u"),
+        .Double(d) => {
+            if !d.is_finite() { fail EvalError { kind: .InvalidArgument("non-finite JSON number") } }
+            out.push(std.json.encode(d))
+        },
+        .String(s) => out.push(std.json.encode(s)),
+        .Bytes(bs) => out.push(std.json.encode(std.enc.base64_str(bs,.Standard))),
+        .Timestamp(t) => out.push(std.json.encode(timestamp_text(t))),
+        .Duration(d) => out.push(std.json.encode(duration_text(d))),
+        .List(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i != 0 { out.push(",") }
+                write_json(xs[i],mut out,depth+1)?
+            }
+            out.push("]")
+        },
+        .Map(m) => {
+            out.push("{")
+            let first = true
+            for k in m.keys_view() {
+                let .String(key) = k else { fail EvalError { kind: .InvalidArgument("JSON object key must be string") } }
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(key))
+                out.push(":")
+                if m.get_view(k) is .Some(x) { write_json(x,mut out,depth+1)? }
+            }
+            out.push("}")
+        },
+        .Object(o) => {
+            out.push("{")
+            let first = true
+            for k in o.fields.keys_view() {
+                if !first { out.push(",") }
+                first = false
+                out.push(std.json.encode(k))
+                out.push(":")
+                if o.fields.get_view(k) is .Some(x) { write_json(x,mut out,depth+1)? }
+            }
+            out.push("}")
+        },
+        .Error(e) => fail e.clone(),
+        _ => fail EvalError { kind: .InvalidArgument("not a JSON value") },
+    }
+}

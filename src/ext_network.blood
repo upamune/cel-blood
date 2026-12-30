@@ -1,0 +1,75 @@
+namespace cel
+
+priv fn ip_value(s: str) -> Value {
+    let .Ok(ip) = try std.sys.IpAddr.parse(s) else { return invalid("IP address") }
+    if ip is .V6(v) && v.hi == 0 && v.lo >> 32 == 65535 { return invalid("IPv4-mapped IPv6") }
+    .Ip(ip)
+}
+
+priv fn cidr_value(s: str) -> Value {
+    let parts = s.split("/")
+    if parts.len() != 2 || parts[1].is_empty() || (parts[1].len() > 1 && parts[1].starts_with("0")) { return invalid("CIDR") }
+    for i in 0..parts[1].len() { if !digit(parts[1].byte(i)) { return invalid("CIDR prefix") } }
+    let .Ip(ip) = ip_value(parts[0]) else { return invalid("CIDR address") }
+    let n: Option<u64> = try std.num.parse_u64(parts[1])
+    let .Some(prefix) = n else { return invalid("CIDR prefix") }
+    if prefix > 128 || (ip is .V4(_) && prefix > 32) { return invalid("CIDR prefix") }
+    .Cidr { address: ip, prefix }
+}
+
+priv fn mask64(bits: u64) -> u64 {
+    if bits == 0 { 0 } else if bits >= 64 { std.u64.MAX } else { std.u64.MAX << (64-bits) }
+}
+
+priv fn masked(ip: std.sys.IpAddr, n: u64) -> std.sys.IpAddr {
+    match ip {
+        .V4(v) => .V4(std.sys.Ipv4Addr.from_bits(v.bits() & (mask64(n) >> 32).to_u32())),
+        .V6(v) => .V6(.{ hi: v.hi & mask64(n), lo: if n <= 64 { 0 } else { v.lo & mask64(n-64) } }),
+    }
+}
+
+priv fn ip_query(name: str, ip: std.sys.IpAddr) -> Value {
+    if name == "family" { return .Int(if ip is .V4(_) { 4 } else { 6 }) }
+    let (unspec, loopback, local, multicast, link_multi, broadcast) = match ip {
+        .V4(v) => {
+            let b = v.bits()
+            (b == 0, b >> 24 == 127, b >> 16 == 0xa9fe, b >> 28 == 14, b >> 8 == 0xe00000, b == 0xffffffff)
+        },
+        .V6(v) => (v.hi == 0 && v.lo == 0, v.hi == 0 && v.lo == 1, v.hi >> 54 == 0x3fa,
+                   v.hi >> 56 == 255, v.hi >> 48 == 0xff02, false),
+    }
+    .Bool(match name {
+        "isUnspecified" => unspec, "isLoopback" => loopback, "isLinkLocalUnicast" => local,
+        "isLinkLocalMulticast" => link_multi,
+        "isGlobalUnicast" => !unspec && !loopback && !local && !multicast && !broadcast,
+        _ => return unsupported(name),
+    })
+}
+
+priv fn network_ext(name: str, a: [Value]) -> Value {
+    if a.len() == 1 {
+        if a[0] is .String(s) {
+            if name == "cidr" { return cidr_value(s) }
+            let v = ip_value(s)
+            if name == "isIP" { return .Bool(v is .Ip(_)) }
+            if name == "ip.isCanonical" && v is .Ip(ip) { return .Bool(ip.text() == s) }
+            if name is "ip" | "ip.isCanonical" { return move v }
+        }
+        if a[0] is .Ip(ip) { return ip_query(name,ip) }
+        if a[0] is .Cidr { address, prefix } {
+            return match name {
+                "ip" => .Ip(address), "prefixLength" => .Int(prefix.to_i64()),
+                "masked" => .Cidr { address: masked(address,prefix), prefix }, _ => unsupported(name),
+            }
+        }
+    }
+    if a.len() == 2 && a[0] is .Cidr { address, prefix } {
+        let v = if a[1] is .String(s) { if name == "containsIP" { ip_value(s) } else { cidr_value(s) } } else { a[1].clone() }
+        if exceptional(v) { return move v }
+        if name == "containsIP" && v is .Ip(ip) { return .Bool(masked(address,prefix) == masked(ip,prefix)) }
+        if name == "containsCIDR" && v is .Cidr { address: other, prefix: bits } {
+            return .Bool(bits >= prefix && masked(address,prefix) == masked(other,prefix))
+        }
+    }
+    unsupported(name)
+}

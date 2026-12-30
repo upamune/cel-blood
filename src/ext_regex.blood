@@ -1,0 +1,79 @@
+namespace cel
+
+priv fn capture_text(s: str, caps: regex.Captures, group: u64) -> Option<str> {
+    let .Some(span) = caps.get(group) else { return .Some("") }
+    if !s.is_char_boundary(span.lo) || !s.is_char_boundary(span.hi) { return .None }
+    .Some(s[span.lo..span.hi].clone())
+}
+
+// CEL replacement syntax has only single-digit backreferences and \\.
+// Dollar signs in a replacement are always literal.
+priv fn replacement(s: str, caps: regex.Captures, replacement: str, mut out: str) -> bool {
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < replacement.len() {
+        if replacement.byte(i) != '\\' { i += 1; continue }
+        out.push(replacement[start..i])
+        i += 1
+        let c = byte_at(replacement,i)
+        if c == '\\' { out.push("\\") }
+        else if digit(c) && (c-'0').to_u64() < caps.len() {
+            let .Some(text) = capture_text(s,caps,(c-'0').to_u64()) else { return false }
+            out.push(text)
+        } else { return false }
+        i += 1
+        start = i
+    }
+    out.push(replacement[start..replacement.len()])
+    true
+}
+
+priv fn regex_ext(name: str, a: [Value]) -> Value {
+    if a.len() < 2 { return unsupported(name) }
+    let .String(s) = a[0] else { return unsupported(name) }
+    let .String(pattern) = a[1] else { return unsupported(name) }
+    let .Ok(m) = try regex.Matcher.compile(pattern, .{}) else { return err(.Regex("invalid expression")) }
+    if name == "matches" && a.len() == 2 { return .Bool(m.is_match_bytes_at(s,0)) }
+    let replace = name == "regex.replace"
+    let limit: i64 = -1
+    if replace {
+        if a.len() < 3 || a.len() > 4 || !(a[2] is .String(_)) { return unsupported(name) }
+        if a.len() == 4 {
+            let .Int(n) = a[3] else { return unsupported(name) }
+            limit = n
+        }
+    } else if a.len() != 2 || m.capture_names().len() > 1 { return err(.Regex("expected at most one capture")) }
+    let out = ""
+    let xs: Vec<Value> = []
+    let at: u64 = 0
+    let emitted: u64 = 0
+    let previous: Option<u64> = .None
+    while at <= s.len() && limit != 0 {
+        let .Some(caps) = m.captures_at(s,at) else { break }
+        let .Some(span) = caps.get(0) else { break }
+        let end = span.hi
+        if !s.is_char_boundary(span.lo) || !s.is_char_boundary(end) { return err(.Regex("non-Unicode match")) }
+        if span.lo != end || previous != .Some(end) {
+            if replace && a[2] is .String(repl) {
+                out.push(s[emitted..span.lo])
+                if !replacement(s,caps,repl,mut out) { return err(.Regex("invalid replacement")) }
+                emitted = end
+            } else {
+                if caps.len() > 2 { return err(.Regex("too many captures")) }
+                let .Some(text) = capture_text(s,caps,caps.len()-1) else { return err(.Regex("invalid capture")) }
+                if name == "regex.extract" { return some(.String(text.clone())) }
+                if !text.is_empty() { xs.push(.String(move text)) }
+            }
+            if limit > 0 { limit -= 1 }
+        }
+        previous = .Some(end)
+        at = end
+        if span.lo == end {
+            if at == s.len() { break }
+            at += 1
+            while !s.is_char_boundary(at) { at += 1 }
+        }
+    }
+    if replace { out.push(s[emitted..s.len()]); return .String(move out) }
+    if name == "regex.extract" { .Optional(.None) } else { .List(move xs) }
+}

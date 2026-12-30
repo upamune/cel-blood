@@ -1,0 +1,154 @@
+namespace cel
+
+priv fn default_field(ty: Type) -> Value {
+    match ty {
+        .Int => .Int(0), .Uint => .Uint(0), .Double => .Double(0.0), .Bool => .Bool(false),
+        .String => .String(""), .Bytes => .Bytes([]), .List(_) => .List([]), .Map(_,_) => .Map(Map.new()),
+        .Object(n) => .Object(.{ type_name: n.clone(), fields: Map.new() }),
+        .Enum(n) => .Enum { name: n.clone(), number: 0 },
+        .Timestamp => make_timestamp(0,0), .Duration => make_duration(0,0),
+        _ => .Null,
+    }
+}
+
+priv fn present(schema: MessageSchema, f: FieldSchema, v: Value) -> bool {
+    let ty = f.field_type()
+    if ty is .List(_) | .Map(_,_) { return !zero(v) }
+    if ty is .Wrapper(_) | .Object(_) | .Duration | .Timestamp | .Any { return !(v is .Null) }
+    schema.proto2 || f.explicit_presence || !f.oneof.is_empty() || ty is .Dyn | .Null || !zero(v)
+}
+
+priv fn select_field(env: Env, base: Value, name: str, test_only: bool, opt: bool) -> Value {
+    if exceptional(base) { return base.clone() }
+    if base is .Optional(.None) { return if test_only { .Bool(false) } else { .Optional(.None) } }
+    if base is .Optional(.Some(v)) { return select_field(env, v.view(), name, test_only, true) }
+    if base is .Map(m) {
+        let k = MapKey.String(name.clone())
+        if test_only { return .Bool(m.contains(k)) }
+        if m.lookup(k) is .Some(v) { return if opt { some(v) } else { v.clone() } }
+        return if opt { .Optional(.None) } else { err(.NoSuchKey) }
+    }
+    let .Object(o) = base else { return unsupported("select") }
+    let .Some(schema) = env.messages.get_view(o.type_name) else { return err(.NoSuchField(name.clone())) }
+    let .Some(f) = schema.field(name) else { return err(.NoSuchField(name.clone())) }
+    if o.fields.get_view(name) is .Some(v) {
+        if test_only { return .Bool(present(schema,f,v)) }
+        if opt { return if present(schema,f,v) { some(v) } else { .Optional(.None) } }
+        return v.to_owned()
+    }
+    if test_only { return .Bool(false) }
+    if opt { return .Optional(.None) }
+    if f.default_value is .Some(v) { return v.clone() }
+    default_field(f.field_type())
+}
+
+// google.protobuf.Value uses JSON numbers. Preserve integer precision outside
+// the exactly representable range by using the protobuf JSON string form.
+priv fn proto_json(v: Value) -> Value {
+    match v {
+        .Int(i) => if i > 9007199254740991 || i < -9007199254740991 { .String("$i") } else { .Double(i.to_f64()) },
+        .Uint(u) => if u > 9007199254740991 { .String("$u") } else { .Double(u.to_f64()) },
+        .Bytes(bs) => .String(std.enc.base64_str(bs, .Standard)),
+        .Duration(_) | .Timestamp(_) => convert("string", v),
+        .Object(o) => {
+            if o.type_name == "google.protobuf.FieldMask" {
+                let paths = o.fields.lookup("paths") ?? Value.List([])
+                return string_ext("join", [paths.clone(), .String(",")])
+            }
+            let m: Map<MapKey,Value> = Map.new()
+            for k in o.fields.keys_view() {
+                if o.fields.get_view(k) is .Some(x) { m.insert(.String(k.clone()), proto_json(x)) }
+            }
+            .Map(move m)
+        },
+        .Map(_) => field_value(map_of(.String,.Dyn), v, false, false),
+        .List(_) => field_value(list_of(.Dyn), v, false, false),
+        .Double(_) | .String(_) | .Bool(_) | .Null => v.clone(),
+        _ => invalid("unsupported protobuf Value"),
+    }
+}
+
+priv fn field_value(ty: Type, v: Value, narrow: bool, narrow_key: bool) -> Value {
+    if exceptional(v) { return v.clone() }
+    match ty {
+        .Dyn => return proto_json(v),
+        .Any => return v.clone(),
+        .Wrapper(inner) => return field_value(inner.view(),v,narrow,false),
+        .List(inner) => {
+            let .List(xs) = v else { return invalid("expected repeated field") }
+            let out: Vec<Value> = []
+            for x in xs {
+                let item = field_value(inner.view(), x, narrow, false)
+                if exceptional(item) { return move item }
+                out.push(move item)
+            }
+            return .List(move out)
+        },
+        .Map(kt, vt) => {
+            let .Map(m) = v else { return invalid("expected map field") }
+            let out: Map<MapKey,Value> = Map.new()
+            for k in m.keys_view() {
+                let key = field_value(kt.view(),key_value(k),narrow_key,false)
+                if exceptional(key) { return move key }
+                if m.get_view(k) is .Some(x) {
+                    let item = field_value(vt.view(),x,narrow,false)
+                    if exceptional(item) { return move item }
+                    out.insert(k.clone(), move item)
+                }
+            }
+            return .Map(move out)
+        },
+        _ => {},
+    }
+    if ty.type_name() != v.type_name() { return err(.TypeMismatch { expected: ty.type_name(), actual: v.type_name() }) }
+    if narrow {
+        if v is .Int(i) && (i < -2147483648 || i > 2147483647) { return err(.IntegerOverflow) }
+        if v is .Uint(u) && u > 4294967295 { return err(.IntegerOverflow) }
+        if v is .Double(d) { return .Double(d.to_f32().to_f64()) }
+    }
+    v.clone()
+}
+
+priv fn construct(env: Env, name: str, m: Map<str,Value>) -> Value {
+    for n in resolve_candidates(env.options.container, name) {
+        if env.messages.get_view(n) is .Some(schema) { return build_message(env, schema, m, 0) }
+    }
+    invalid("unknown message")
+}
+
+priv fn build_message(env: Env, schema: MessageSchema, m: Map<str, Value>, depth: u64) -> Value {
+    let fields: Map<str,Value> = Map.new()
+    let groups: Set<str> = Set.new()
+    for k in m.keys_view() {
+        let .Some(f) = schema.field(k) else { return err(.NoSuchField(k.clone())) }
+        let .Some(x) = m.get_view(k) else { return err(.NoSuchField(k.clone())) }
+        let ty = f.field_type()
+        if x is .Null && ty is .Wrapper(_) | .Object(_) | .Timestamp | .Duration | .Any { continue }
+        if !f.oneof.is_empty() && !groups.insert(f.oneof.clone()) { return invalid("multiple fields in oneof") }
+        let v = field_value(ty, x, f.narrow, f.narrow_key)
+        if exceptional(v) { return move v }
+        if present(schema, f, v) { fields.insert(k.clone(), move v) }
+    }
+    match message_type(schema.name) {
+        .Wrapper(inner) => fields.lookup("value") ?? default_field(inner.view()),
+        .List(_) => fields.lookup("values") ?? Value.List([]),
+        .Map(_,_) => fields.lookup("fields") ?? Value.Map(Map.new()),
+        .Dyn => {
+            for k in fields.keys_view() { return fields.lookup(k) ?? Value.Null }
+            .Null
+        },
+        .Any => unpack_any(env, fields, depth),
+        .Duration | .Timestamp => {
+            let .Int(s) = fields.lookup("seconds") ?? Value.Int(0) else { return invalid("seconds") }
+            let .Int(n) = fields.lookup("nanos") ?? Value.Int(0) else { return invalid("nanos") }
+            if schema.name == "google.protobuf.Timestamp" {
+                if n < 0 || n >= 1000000000 { return err(.TimestampOverflow) }
+                make_timestamp(s,n.to_i32())
+            } else {
+                if n <= -1000000000 || n >= 1000000000 || s > 0 && n < 0 || s < 0 && n > 0 { return err(.DurationOverflow) }
+                make_duration(s,n.to_i32())
+            }
+        },
+        _ => .Object(.{ type_name: schema.name.clone(), fields: move fields }),
+    }
+}

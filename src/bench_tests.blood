@@ -31,3 +31,26 @@ pub fn bench_check(mut b: std.perf.Bencher) -> u64 {
     }
     total
 }
+
+priv fn bench_expression(mut b: std.perf.Bencher, source: str) -> u64 {
+    let env = Env.standard()
+    let a = Activation.new()
+    let .Ok(tree) = try env.compile(source) else { return 0 }
+    let total: u64 = 0
+    while b.step() {
+        if (try env.eval(tree,a)) is .Ok(.Bool(true)) { total = total.wrapping_add(1) }
+    }
+    total
+}
+
+pub fn bench_eval_simple(mut b: std.perf.Bencher) -> u64 {
+    bench_expression(mut b, "1 + 2 * 3 == 7")
+}
+
+pub fn bench_eval_comprehension(mut b: std.perf.Bencher) -> u64 {
+    bench_expression(mut b, "[1,2,3,4,5,6,7,8].map(x,x*2).all(y,y>0)")
+}
+
+pub fn bench_eval_regex(mut b: std.perf.Bencher) -> u64 {
+    bench_expression(mut b, "'request-1234'.matches('[a-z]+-[0-9]+')")
+}

@@ -1,0 +1,206 @@
+namespace cel
+
+priv fn int_math(op: str, a: i64, b: i64) -> Value {
+    if b == 0 && op == "_/_" { return err(.DivisionByZero) }
+    if b == 0 && op == "_%_" { return err(.ModuloByZero) }
+    if a == std.i64.MIN && b == -1 && op is "_/_" | "_%_" { return err(.IntegerOverflow) }
+    let result = match op {
+        "_+_" => try a.checked_add(b), "_-_" => try a.checked_sub(b),
+        "_*_" => try a.checked_mul(b), "-_" => try a.checked_neg(),
+        "_/_" => return .Int(a / b), "_%_" => return .Int(a % b),
+        _ => return unsupported(op),
+    }
+    if result is .Ok(v) { .Int(v) } else { err(.IntegerOverflow) }
+}
+
+priv fn uint_math(op: str, a: u64, b: u64) -> Value {
+    if b == 0 && op == "_/_" { return err(.DivisionByZero) }
+    if b == 0 && op == "_%_" { return err(.ModuloByZero) }
+    let result = match op {
+        "_+_" => try a.checked_add(b), "_-_" => try a.checked_sub(b), "_*_" => try a.checked_mul(b),
+        "_/_" => return .Uint(a / b), "_%_" => return .Uint(a % b),
+        _ => return unsupported(op),
+    }
+    if result is .Ok(v) { .Uint(v) } else { err(.IntegerOverflow) }
+}
+
+priv fn arithmetic(op: str, a: Value, b: Value) -> Value {
+    if a is .Int(x) && b is .Int(y) { return int_math(op, x, y) }
+    if a is .Uint(x) && b is .Uint(y) { return uint_math(op, x, y) }
+    if a is .Double(x) && b is .Double(y) {
+        return match op {
+            "_+_" => .Double(x+y), "_-_" => .Double(x-y),
+            "_*_" => .Double(x*y), "_/_" => .Double(x/y), _ => unsupported(op),
+        }
+    }
+    if op == "_+_" {
+        if a is .String(x) && b is .String(y) { return .String("$x$y") }
+        if a is .List(x) && b is .List(y) {
+            let out = x.clone()
+            for v in y { out.push(v.clone()) }
+            return .List(move out)
+        }
+        if a is .Bytes(x) && b is .Bytes(y) {
+            let out = x.clone()
+            for v in y { out.push(v) }
+            return .Bytes(move out)
+        }
+    }
+    if op is "_+_" | "_-_" { return time_math(op, a, b) }
+    unsupported(op)
+}
+
+priv fn numeric(v: Value) -> bool { v is .Int(_) | .Uint(_) | .Double(_) }
+
+priv fn compare(op: str, a: Value, b: Value) -> Value {
+    if op is "_==_" | "_!=_" { return .Bool(cel_eq(a, b) == (op == "_==_")) }
+    // CEL relational operators promote a mixed floating pair. Equality and
+    // key lookup intentionally retain the exact cross-numeric comparison.
+    if a is .Double(_) && b is .Int(_) | .Uint(_) { return compare(op,a,convert("double",b)) }
+    if b is .Double(_) && a is .Int(_) | .Uint(_) { return compare(op,convert("double",a),b) }
+    let .Some(order) = cel_cmp(a, b) else {
+        if numeric(a) && numeric(b) { return .Bool(false) }
+        return unsupported(op)
+    }
+    .Bool(match op {
+        "_<_" => order == .Less, "_<=_" => order != .Greater,
+        "_>_" => order == .Greater, _ => order != .Less,
+    })
+}
+
+priv fn double_text(d: f64) -> str {
+    if d.is_nan() { return "NaN" }
+    if !d.is_finite() { return if d < 0.0 { "-Infinity" } else { "Infinity" } }
+    let out = ""
+    std.text.push_f64_shortest(mut out, d)
+    out
+}
+
+priv fn convert(name: str, v: Value) -> Value {
+    if name == "dyn" || name == v.type_name() && name != "type" { return v.clone() }
+    if name == "type" {
+        let t = match v {
+            .Int(_) => Type.Int, .Uint(_) => Type.Uint, .Bool(_) => Type.Bool, .Double(_) => Type.Double,
+            .String(_) => Type.String, .Bytes(_) => Type.Bytes, .Null => Type.Null,
+            .List(_) => list_of(.Dyn), .Map(_) => map_of(.Dyn, .Dyn), .Type(_) => type_of(.Dyn),
+            .Timestamp(_) => Type.Timestamp, .Duration(_) => Type.Duration, .Optional(_) => optional_of(.Dyn),
+            .Ip(_) | .Cidr { .. } => Type.Abstract { name: v.type_name(), params: [] },
+            .Enum { .. } => Type.Enum(v.type_name()), _ => Type.Object(v.type_name()),
+        }
+        return .Type(move t)
+    }
+    if name == "string" {
+        return match v {
+            .Int(i) => .String("$i"), .Uint(u) => .String("$u"), .Bool(b) => .String("$b"),
+            .Double(d) => .String(double_text(d)),
+            .Bytes(bs) => if (try std.text.from_utf8(bs)) is .Ok(s) { .String(s.clone()) } else { invalid("invalid UTF-8") },
+            .Timestamp(t) => .String(timestamp_text(t)), .Duration(d) => .String(duration_text(d)),
+            .Ip(ip) => .String(ip.text()), .Cidr { address, prefix } => .String("${address.text()}/$prefix"),
+            _ => unsupported(name),
+        }
+    }
+    if name == "int" {
+        return match v {
+            .Uint(u) if u <= 9223372036854775807 => .Int(u.to_i64()),
+            .Double(d) if d >= -9223372036854775808.0 && d < 9223372036854775808.0 => .Int(d.to_i64()),
+            .Double(_) | .Uint(_) => err(.IntegerOverflow),
+            .Timestamp(t) => .Int(t.seconds()), .Duration(d) => .Int(d.seconds()),
+            .String(s) => { let n: Option<i64> = try std.num.parse_i64(s); if n is .Some(i) { .Int(i) } else { invalid(name) } },
+            _ => unsupported(name),
+        }
+    }
+    if name == "uint" {
+        return match v {
+            .Int(i) if i >= 0 => .Uint(i.to_u64()),
+            .Double(d) if d >= 0.0 && d < 18446744073709551616.0 => .Uint(d.to_u64()),
+            .Double(_) | .Int(_) => err(.IntegerOverflow),
+            .String(s) => { let n: Option<u64> = try std.num.parse_u64(s); if n is .Some(i) { .Uint(i) } else { invalid(name) } },
+            _ => unsupported(name),
+        }
+    }
+    if name == "double" {
+        return match v {
+            .Uint(u) => .Double(u.to_f64()), .Int(i) => .Double(i.to_f64()),
+            .String(s) => match s {
+                "NaN" => .Double(std.f64.NAN), "Inf" | "Infinity" | "+Infinity" | "+Inf" => .Double(std.f64.INFINITY),
+                "-Inf" | "-Infinity" => .Double(std.f64.NEG_INFINITY),
+                _ => if (try std.num.parse_f64(s)) is .Ok(d) { .Double(d) } else { invalid(name) },
+            },
+            _ => unsupported(name),
+        }
+    }
+    if name == "bytes" && v is .String(s) { return .Bytes(std.bytes.of_str(s)) }
+    if name == "bool" && v is .String(s) {
+        return match s {
+            "true" | "True" | "TRUE" | "1" | "t" | "T" => .Bool(true),
+            "false" | "False" | "FALSE" | "0" | "f" | "F" => .Bool(false),
+            _ => invalid(name),
+        }
+    }
+    if name == "timestamp" {
+        if v is .Timestamp(_) { return v.clone() }
+        if v is .Int(i) { return make_timestamp(i, 0) }
+        if v is .String(s) { return parse_timestamp(s) }
+    }
+    if name == "duration" {
+        if v is .Duration(_) { return v.clone() }
+        if v is .String(s) { return parse_duration(s) }
+    }
+    unsupported(name)
+}
+
+priv fn builtin(env: Env, name: str, a: [Value]) -> Value {
+    if name == "optional.none" && a.len() == 0 { return .Optional(.None) }
+    if a.len() == 0 { return unsupported(name) }
+    let x = a[0]
+    if a.len() == 1 {
+        match name {
+            "-_" => return match x { .Int(i) => int_math(name,i,0), .Double(d) => .Double(-d), _ => unsupported(name) },
+            "!_" => return if x is .Bool(b) { .Bool(!b) } else { unsupported(name) },
+            "optional.of" => return some(x),
+            "optional.ofNonZeroValue" => return if zero(x) { .Optional(.None) } else { some(x) },
+            "hasValue" => return if x is .Optional(o) { .Bool(o.is_some()) } else { unsupported(name) },
+            "value" => return if x is .Optional(.Some(v)) { v.get() } else { invalid("empty optional") },
+            "type" | "dyn" | "bool" | "int" | "uint" | "double" | "string" | "bytes" | "timestamp" | "duration" => return convert(name, x),
+            "size" => return match x {
+                .List(xs) => .Int(xs.len().to_i64()), .Map(m) => .Int(m.len().to_i64()),
+                .Bytes(bs) => .Int(bs.len().to_i64()), .String(s) => {
+                    let n: i64 = 0
+                    for _ in s.chars() { n += 1 }
+                    .Int(n)
+                },
+                _ => unsupported(name),
+            },
+            "base64.encode" => return if x is .Bytes(bs) { .String(std.enc.base64_str(bs, .Standard)) } else { unsupported(name) },
+            "base64.decode" => {
+                if x is .String(s) {
+                    let mode = if s.ends_with("=") { std.enc.Base64.Standard } else { std.enc.Base64.StandardNoPad }
+                    if (try std.enc.base64_decode_vec(s, mode)) is .Ok(bs) { return .Bytes(bs.clone()) }
+                }
+                return invalid("base64")
+            },
+            _ => {},
+        }
+    }
+    if a.len() == 2 {
+        let y = a[1]
+        match name {
+            "_+_" | "_-_" | "_*_" | "_/_" | "_%_" => return arithmetic(name, x, y),
+            "_==_" | "_!=_" | "_<_" | "_<=_" | "_>_" | "_>=_" => return compare(name, x, y),
+            "_[_]" | "_[?_]" => return index_value(x, y, name == "_[?_]"),
+            "_?._" => return if y is .String(field) { select_field(env, x, field, false, true) } else { unsupported(name) },
+            "@in" => return match y {
+                .List(xs) => .Bool(list_has(xs, x)),
+                .Map(m) => .Bool(map_key(x, true) is .Some(k) && m.contains(k)),
+                _ => unsupported(name),
+            },
+            _ => {},
+        }
+    }
+    if name.starts_with("math.") { return math_ext(name, a) }
+    if name.starts_with("get") { return time_access(name, a) }
+    if name.starts_with("regex.") || name == "matches" { return regex_ext(name, a) }
+    if x is .Ip(_) | .Cidr { .. } || name is "ip" | "cidr" | "isIP" | "ip.isCanonical" { return network_ext(name, a) }
+    if x is .String(_) || name == "join" { return string_ext(name, a) }
+    collections_ext(name, a)
+}

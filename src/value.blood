@@ -87,6 +87,8 @@ pub struct ObjectValue {
 
 /// Use the enum constructors directly. Map and object keys are unique.
 pub enum Value {
+    Error(EvalError), Unknown(UnknownSet), Optional(Option<Box<Value>>),
+    Ip(std.sys.IpAddr), Cidr { address: std.sys.IpAddr, prefix: u64 },
     Null, Bool(bool), Int(i64), Uint(u64), Double(f64), String(str), Bytes(Vec<u8>),
     Timestamp(Timestamp), Duration(Duration), List(Vec<Value>),
     Map(Map<MapKey, Value>), Object(ObjectValue), Type(Type),
@@ -96,6 +98,8 @@ pub enum Value {
 pub fn Value.type_name(v: Value) -> str {
     match v {
         .Null => "null_type",
+        .Unknown(_) => "unknown", .Error(_) => "error", .Optional(_) => "optional_type",
+        .Ip(_) => "net.IP", .Cidr { .. } => "net.CIDR",
         .Bool(_) => "bool",
         .Int(_) => "int",
         .Uint(_) => "uint",
@@ -194,6 +198,10 @@ priv fn maps_equal<K: std.Eq + std.Hash>(a: Map<K, Value>, b: Map<K, Value>) -> 
 pub fn cel_eq(a: Value, b: Value) -> bool {
     match a {
         .Null => b is .Null,
+        .Optional(.None) => b is .Optional(.None),
+        .Optional(.Some(x)) => b is .Optional(.Some(y)) && cel_eq(x.view(), y.view()),
+        .Ip(x) => b is .Ip(y) && x == y,
+        .Cidr { address, prefix } => b is .Cidr { address: y, prefix: p } && address == y && prefix == p,
         .List(xs) => {
             let .List(ys) = b else { return false }
             if xs.len() != ys.len() { return false }

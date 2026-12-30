@@ -1,0 +1,85 @@
+namespace cel
+
+pub struct UnknownSet { ids: Vec<ExprId> = [], attributes: Vec<str> = [] }
+
+/// Bind functions by overload id, or by qualified function name as a fallback.
+/// The receiver, when present, is argument zero. Return Value.Error on failure.
+@derive(Copy)
+pub struct FunctionBinding { invoke: fn([Value]) -> Value }
+
+pub struct Activation {
+    variables: Map<str, Value>,
+    functions: Map<str, FunctionBinding>,
+    unknowns: Vec<str> = [],
+}
+
+pub fn Activation.new() -> Activation { .{ variables: Map.new(), functions: Map.new() } }
+
+@derive(Copy)
+pub struct EvalOptions {
+    max_cost: u64 = 1_000_000,
+    max_depth: u64 = 256,
+    max_comprehension_iters: u64 = 100_000,
+}
+
+priv fn err(move kind: EvalErrorKind) -> Value { .Error(.{ kind: move kind }) }
+priv fn invalid(msg: str) -> Value { err(.InvalidArgument(msg.clone())) }
+priv fn unsupported(name: str) -> Value { err(.UnknownOverload(name.clone())) }
+priv fn some(v: Value) -> Value { .Optional(.Some(Box.new(v.clone()))) }
+priv fn exceptional(v: Value) -> bool { v is .Error(_) | .Unknown(_) }
+
+priv fn merge_failure(a: Value, b: Value) -> Value {
+    if a is .Unknown(x) && b is .Unknown(y) {
+        let out = x.clone()
+        for id in y.ids { if !out.ids.contains(id) { out.ids.push(id) } }
+        for path in y.attributes { if !out.attributes.contains(path) { out.attributes.push(path.clone()) } }
+        return .Unknown(move out)
+    }
+    if b is .Unknown(_) || !exceptional(a) { return b.clone() }
+    a.clone()
+}
+
+// Unknowns can still become absorbing booleans after partial evaluation.
+priv fn logic(and_op: bool, a: Value, b: Value) -> Value {
+    if (a is .Bool(x) && x != and_op) || (b is .Bool(y) && y != and_op) { return .Bool(!and_op) }
+    if exceptional(a) || exceptional(b) { return merge_failure(a, b) }
+    if a is .Bool(_) && b is .Bool(_) { return .Bool(and_op) }
+    unsupported(if and_op { "_&&_" } else { "_||_" })
+}
+
+priv fn not_strictly_false(a: Value) -> Value { .Bool(!(a is .Bool(false))) }
+
+priv fn key_value(k: MapKey) -> Value {
+    match k {
+        .Int(i) => .Int(i), .Uint(u) => .Uint(u), .Bool(b) => .Bool(b), .String(s) => .String(s.clone()),
+    }
+}
+
+priv fn map_key(v: Value, lookup: bool) -> Option<MapKey> {
+    match v {
+        .Int(i) => .Some(.Int(i)), .Uint(u) => .Some(.Uint(u)),
+        .Bool(b) => .Some(.Bool(b)), .String(s) => .Some(.String(s.clone())),
+        .Double(d) if lookup && d >= -9223372036854775808.0 && d < 18446744073709551616.0 =>
+            if d != d.trunc() { .None } else if d < 0.0 { .Some(.Int(d.to_i64())) } else { .Some(.Uint(d.to_u64())) },
+        _ => .None,
+    }
+}
+
+priv fn literal_value(l: Literal) -> Value {
+    match l {
+        .Null => .Null, .Int(i) => .Int(i), .Uint(u) => .Uint(u), .Double(d) => .Double(d),
+        .Bool(b) => .Bool(b), .String(s) => .String(s.clone()), .Bytes(bs) => .Bytes(bs.clone()),
+    }
+}
+
+priv fn zero(v: Value) -> bool {
+    match v {
+        .Null | .Optional(.None) => true, .Bool(b) => !b, .Int(i) => i == 0,
+        .Uint(u) => u == 0, .Double(d) => d == 0.0, .String(s) => s.is_empty(),
+        .Bytes(bs) => bs.is_empty(), .List(xs) => xs.is_empty(), .Map(m) => m.len() == 0,
+        .Object(o) => o.fields.len() == 0, .Enum { number, .. } => number == 0,
+        .Timestamp(t) => t.seconds() == 0 && t.nanos() == 0,
+        .Duration(d) => d.seconds() == 0 && d.nanos() == 0,
+        _ => false,
+    }
+}

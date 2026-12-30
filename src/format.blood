@@ -1,0 +1,102 @@
+namespace cel
+
+priv fn display_value(v: Value) -> Option<str> {
+    match v {
+        .Null => .Some("null"), .Type(ty) => .Some(ty.type_name()),
+        .List(xs) => {
+            let parts: Vec<str> = []
+            for x in xs {
+                let .Some(item) = display_value(x) else { return .None }
+                parts.push(move item)
+            }
+            let body = std.text.join(parts,", ")
+            .Some("[$body]")
+        },
+        .Map(m) => {
+            let parts: Vec<str> = []
+            for k in m.keys_view() {
+                let .Some(key) = display_value(key_value(k)) else { return .None }
+                let .Some(x) = m.get_view(k) else { return .None }
+                let .Some(item) = display_value(x) else { return .None }
+                parts.push("$key: $item")
+            }
+            parts.sort()
+            let body = std.text.join(parts,", ")
+            .Some("{$body}")
+        },
+        _ => if convert("string",v) is .String(s) { .Some(s.clone()) } else { .None },
+    }
+}
+
+priv fn radix(n: u64, base: u64, upper: bool, width: u64) -> str {
+    let digits = if upper { "0123456789ABCDEF" } else { "0123456789abcdef" }
+    let out = ""
+    let rest = n
+    while rest != 0 || out.len() < width {
+        let d = rest%base
+        out = "${digits[d..d+1]}$out"
+        rest /= base
+    }
+    move out
+}
+
+priv fn format_item(code: u8, decimals: u8, v: Value) -> Option<str> {
+    if code == 's' { return display_value(v) }
+    if code == 'b' && v is .Bool(b) { return .Some(if b { "1" } else { "0" }) }
+    if code is 'x' | 'X' && v is .String(_) | .Bytes(_) {
+        let .Bytes(bs) = convert("bytes",v) else { return .None }
+        let out = ""
+        for b in bs { out.push(radix(b.to_u64(),16,code == 'X',2)) }
+        return .Some(move out)
+    }
+    if !numeric(v) { return .None }
+    if code is 'e' | 'f' | 'd' && v is .Double(d) && !d.is_finite() { return .Some(double_text(d)) }
+    if code is 'e' | 'f' {
+        let .Double(d) = convert("double",v) else { return .None }
+        let out = ""
+        if decimals > 18 { return .None }
+        if code == 'e' { std.text.push_f64_sci(mut out,d,decimals) }
+        else { std.text.push_f64_ties_even(mut out,d,decimals) }
+        return .Some(move out)
+    }
+    let base: u64 = match code { 'b' => 2, 'o' => 8, 'x' | 'X' => 16, 'd' => 10, _ => return .None }
+    if v is .Uint(u) { return .Some(radix(u,base,code == 'X',1)) }
+    if v is .Int(i) {
+        let n = if i < 0 { (-(i+1)).to_u64()+1 } else { i.to_u64() }
+        let text = radix(n,base,code == 'X',1)
+        return .Some(if i < 0 { "-$text" } else { text.clone() })
+    }
+    .None
+}
+
+priv fn format_string(s: str, args: [Value]) -> Value {
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    let arg: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '%' { i += 1; continue }
+        out.push(s[start..i])
+        i += 1
+        if byte_at(s,i) == '%' { out.push("%"); i += 1; start = i; continue }
+        let precision: u64 = 6
+        if byte_at(s,i) == '.' {
+            i += 1
+            precision = 0
+            if !digit(byte_at(s,i)) { return invalid("missing precision") }
+            while digit(byte_at(s,i)) {
+                precision = precision*10+(s.byte(i)-'0').to_u64()
+                if precision > 18 { return invalid("precision out of range") }
+                i += 1
+            }
+        }
+        if arg >= args.len() || i >= s.len() { return invalid("missing format argument") }
+        let .Some(item) = format_item(s.byte(i),precision.to_u8(),args[arg]) else { return invalid("format clause") }
+        out.push(item)
+        arg += 1
+        i += 1
+        start = i
+    }
+    out.push(s[start..s.len()])
+    .String(move out)
+}

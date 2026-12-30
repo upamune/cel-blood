@@ -1,0 +1,53 @@
+namespace cel
+
+priv fn extrema(xs: [Value], greatest: bool) -> Value {
+    if xs.len() == 0 { return invalid("empty extrema") }
+    let best: u64 = 0
+    for i in 0..xs.len() {
+        if !numeric(xs[i]) { return invalid("expected number") }
+        if cel_cmp(xs[i], xs[best]) is .Some(ord) && ord != .Equal && (ord == .Greater) == greatest { best = i }
+    }
+    xs[best].clone()
+}
+
+priv fn math_ext(name: str, a: [Value]) -> Value {
+    if name is "math.greatest" | "math.least" {
+        if a.len() == 1 && a[0] is .List(xs) { return extrema(xs, name == "math.greatest") }
+        return extrema(a, name == "math.greatest")
+    }
+    if a.len() == 1 {
+        if a[0] is .Double(d) {
+            return match name {
+                "math.ceil" => .Double(d.ceil()), "math.floor" => .Double(d.floor()),
+                "math.round" => .Double(d.round()), "math.trunc" => .Double(d.trunc()),
+                "math.sqrt" => .Double(d.sqrt()), "math.abs" => .Double(d.abs()),
+                "math.sign" => .Double(if d > 0.0 { 1.0 } else if d < 0.0 { -1.0 } else { d }),
+                "math.isInf" => .Bool(!d.is_nan() && !d.is_finite()),
+                "math.isNaN" => .Bool(d.is_nan()), "math.isFinite" => .Bool(d.is_finite()),
+                _ => unsupported(name),
+            }
+        }
+        if a[0] is .Int(i) {
+            if name == "math.abs" { return if i < 0 { int_math("-_", i, 0) } else { .Int(i) } }
+            if name == "math.sign" { return .Int(if i < 0 { -1 } else if i > 0 { 1 } else { 0 }) }
+        }
+        if a[0] is .Uint(u) {
+            if name == "math.abs" { return .Uint(u) }
+            if name == "math.sign" { return .Uint(if u == 0 { 0 } else { 1 }) }
+        }
+    }
+    let x = match a[0] { .Int(i) => i.to_u64(), .Uint(u) => u, _ => return unsupported(name) }
+    let result = if name == "math.bitNot" && a.len() == 1 {
+        x ^ std.u64.MAX
+    } else if a.len() == 2 && name is "math.bitShiftLeft" | "math.bitShiftRight" {
+        let .Int(count) = a[1] else { return unsupported(name) }
+        if count < 0 { return invalid("negative shift") }
+        if count >= 64 { 0 } else if name == "math.bitShiftLeft" { x << count.to_u64() } else { x >> count.to_u64() }
+    } else if a.len() == 2 && a[0].type_name() == a[1].type_name() {
+        let y = match a[1] { .Int(i) => i.to_u64(), .Uint(u) => u, _ => return unsupported(name) }
+        match name {
+            "math.bitAnd" => x & y, "math.bitOr" => x | y, "math.bitXor" => x ^ y, _ => return unsupported(name),
+        }
+    } else { return unsupported(name) }
+    if a[0] is .Int(_) { .Int(result.to_i64()) } else { .Uint(result) }
+}

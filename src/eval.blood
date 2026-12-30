@@ -1,0 +1,411 @@
+namespace cel
+
+@derive(Copy)
+priv struct Program {
+    env: view Env, ast: view Ast, refs: view Map<ExprId, Reference>, activation: view Activation,
+}
+
+priv struct Binding { name: str, value: Value, lazy: Option<ExprId> = .None }
+
+priv struct Runtime {
+    options: EvalOptions, cost: u64 = 0, iterations: u64 = 0,
+    stopped: Option<EvalError> = .None, locals: Vec<Binding> = [],
+}
+
+pub fn Env.eval(env: Env, expr: CheckedExpr, activation: Activation, options: EvalOptions = .{}) -> Value fails { EvalError } {
+    run(.{ env, ast: expr.ast, refs: expr.ref_map, activation }, expr.root, options)?
+}
+
+pub fn Env.eval_parsed(env: Env, expr: ParsedExpr, activation: Activation, options: EvalOptions = .{}) -> Value fails { EvalError } {
+    let refs: Map<ExprId, Reference> = Map.new()
+    run(.{ env, ast: expr.ast, refs, activation }, expr.root, options)?
+}
+
+priv fn run(p: Program, root: ExprId, options: EvalOptions) -> Value fails { EvalError } {
+    let r = Runtime { options }
+    let value = r.eval_node(p, root, 0)
+    if r.stopped is .Some(e) { fail e.clone() }
+    if value is .Error(e) { fail e.clone() }
+    move value
+}
+
+// Limits are sticky, so a later absorbing operand cannot swallow exhaustion.
+priv fn charge(mut r: Runtime, n: u64, depth: u64) -> bool {
+    if r.stopped.is_some() { return false }
+    let limit = std.num.min(r.options.max_depth, 256)
+    if depth >= limit {
+        r.stopped = .Some(.{ kind: .DepthLimit(limit) })
+    } else if n > r.options.max_cost - r.cost {
+        r.stopped = .Some(.{ kind: .CostLimitExceeded(r.options.max_cost) })
+    } else {
+        r.cost += n
+        return true
+    }
+    false
+}
+
+priv fn Runtime.iterate(mut r: Runtime) -> bool {
+    if r.iterations >= r.options.max_comprehension_iters {
+        r.stopped = .Some(.{ kind: .CostLimitExceeded(r.options.max_comprehension_iters) })
+        return false
+    }
+    r.iterations += 1
+    true
+}
+
+priv fn path_of(ast: Ast, id: ExprId, depth: u64) -> Option<str> {
+    if depth >= 256 { return .None }
+    let .Some(e) = ast.get_view(id) else { return .None }
+    match e.kind {
+        .Ident(n) => .Some(n.clone()),
+        .Select { operand, field, .. } => {
+            let .Some(base) = path_of(ast, operand, depth + 1) else { return .None }
+            .Some("$base.$field")
+        },
+        .Call { function, args, .. } => {
+            if args.len() != 2 || !(function is "_[_]" | "_[?_]" | "_?._") { return .None }
+            let .Some(base) = path_of(ast, args[0], depth + 1) else { return .None }
+            let .Some(key) = ast.get_view(args[1]) else { return .None }
+            match key.kind {
+                .Literal(.String(k)) => .Some("$base.$k"), .Literal(.Int(i)) => .Some("$base.$i"),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn Runtime.restore(mut r: Runtime, mark: u64) {
+    while r.locals.len() > mark { if (try r.locals.pop()).is_err() { break } }
+}
+
+priv fn Runtime.resolve(mut r: Runtime, p: Program, id: ExprId, move name: str, depth: u64) -> Option<Value> from {} {
+    let i = r.locals.len()
+    while i > 0 {
+        i -= 1
+        if r.locals[i].name != name { continue }
+        if r.locals[i].lazy is .Some(slot) {
+            // Temporarily hide later declarations and the caller's inner scope.
+            let tail: Vec<Binding> = []
+            while r.locals.len() > i {
+                let .Ok(b) = try r.locals.pop() else { break }
+                tail.push(move b)
+            }
+            let value = r.eval_node(p, slot, depth)
+            r.locals.push(.{ name: name.clone(), value: value.clone() })
+            if (try tail.pop()).is_err() { return .None }
+            while !tail.is_empty() {
+                let .Ok(b) = try tail.pop() else { break }
+                r.locals.push(move b)
+            }
+            return .Some(move value)
+        }
+        return .Some(r.locals[i].value.clone())
+    }
+    if p.refs.get_view(id) is .Some(ref) {
+        if ref.value is .Some(v) { return .Some(v.clone()) }
+        return p.activation.variables.lookup(ref.name)
+    }
+    for n in resolve_candidates(p.env.options.container, name) {
+        if n == "dyn" { continue }
+        if p.activation.variables.lookup(n) is .Some(v) { return .Some(v.clone()) }
+        if p.env.constants.lookup(n) is .Some(v) { return .Some(v.clone()) }
+    }
+    .None
+}
+
+priv fn shadowed(r: Runtime, path: str) -> bool {
+    for b in r.locals {
+        if path == b.name || path.starts_with("${b.name}.") { return true }
+    }
+    false
+}
+
+priv fn Runtime.eval_node(mut r: Runtime, p: Program, id: ExprId, depth: u64) -> Value from {} {
+    if !charge(mut r, 1, depth) { return .Null }
+    let .Some(e) = p.ast.get_view(id) else { return invalid("invalid expression id") }
+    if !p.activation.unknowns.is_empty() && path_of(p.ast, id, 0) is .Some(path) && !shadowed(r,path) {
+        for pattern in p.activation.unknowns {
+            if path == pattern || (pattern.ends_with(".*") && path.starts_with(pattern[0..pattern.len()-1])) {
+                return .Unknown(.{ ids: [id], attributes: [path.clone()] })
+            }
+        }
+    }
+    let mark = r.locals.len()
+    let d = depth + 1
+    let value = match e.kind {
+        .Literal(l) => literal_value(l),
+        .Ident(n) => r.resolve(p, id, n.clone(), d) ?? err(.UnknownIdent(n.clone())),
+        .Select { operand, field, test_only } => {
+            if !test_only && (p.refs.contains(id) || p.refs.len() == 0) && path_of(p.ast, id, 0) is .Some(path) && !shadowed(r,path) &&
+                r.resolve(p, id, path.clone(), d) is .Some(v) { return v.clone() }
+            let base = r.eval_node(p, operand, d)
+            select_field(p.env, base, field, test_only, false)
+        },
+        .Call { target, function, args } => r.call(p, id, target, function, args, d),
+        .Comprehension { iter_var, iter_var2, iter_range, accu_var, accu_init, loop_condition, loop_step, result } =>
+            r.fold(p, d, iter_var.clone(), iter_var2.clone(), iter_range, accu_var.clone(), accu_init, loop_condition, loop_step, result),
+        .List { elements, optional_indices } => {
+            let xs: Vec<Value> = []
+            for i in 0..elements.len() {
+                let v = r.eval_node(p, elements[i], d)
+                if exceptional(v) || r.stopped.is_some() { return move v }
+                if optional_indices.contains(i) {
+                    if v is .Optional(.None) { continue }
+                    let .Optional(.Some(x)) = v else { return invalid("expected optional element") }
+                    xs.push(x.get())
+                } else { xs.push(move v) }
+            }
+            Value.List(move xs)
+        },
+        .Map { entries, optional_indices } => {
+            let m: Map<MapKey, Value> = Map.new()
+            for i in 0..entries.len() {
+                let k = r.eval_node(p, entries[i].0, d)
+                if exceptional(k) { return move k }
+                let .Some(key) = map_key(k, false) else { return invalid("invalid map key") }
+                let v = r.eval_node(p, entries[i].1, d)
+                if exceptional(v) || r.stopped.is_some() { return move v }
+                if optional_indices.contains(i) {
+                    if v is .Optional(.None) { continue }
+                    let .Optional(.Some(x)) = v else { return invalid("expected optional entry") }
+                    v = x.get()
+                }
+                if m.contains(key) { return err(.DuplicateKey) }
+                m.insert(move key, move v)
+            }
+            Value.Map(move m)
+        },
+        .Struct { type_name, fields, optional_indices } => {
+            let m: Map<str, Value> = Map.new()
+            for i in 0..fields.len() {
+                let v = r.eval_node(p, fields[i].1, d)
+                if exceptional(v) || r.stopped.is_some() { return move v }
+                if optional_indices.contains(i) {
+                    if v is .Optional(.None) { continue }
+                    let .Optional(.Some(x)) = v else { return invalid("expected optional field") }
+                    v = x.get()
+                }
+                if m.contains(fields[i].0) { return err(.DuplicateKey) }
+                m.insert(fields[i].0.clone(), move v)
+            }
+            let name = if p.refs.get_view(id) is .Some(ref) { ".${ref.name}" } else { type_name.clone() }
+            construct(p.env, name, m)
+        },
+    }
+    r.restore(mark)
+    if r.stopped.is_some() || !charge_contents(mut r,value,0) { return .Null }
+    if value is .Error(e1) && e1.span.is_none() { return .Error(.{ kind: e1.kind.clone(), span: .Some(e.span) }) }
+    move value
+}
+
+priv fn Runtime.fold(mut r: Runtime, p: Program, d: u64, move first: str, move second: str, range: ExprId,
+                     move accu: str, init: ExprId, guard: ExprId, step: ExprId, result: ExprId) -> Value from {} {
+    let source = r.eval_node(p, range, d)
+    if exceptional(source) { return move source }
+    let len = match source {
+        .List(xs) => xs.len(), .Map(m) => m.len(), _ => return invalid("expected list or map"),
+    }
+    let initial = r.eval_node(p, init, d)
+    let mark = r.locals.len()
+    r.locals.push(.{ name: move accu, value: move initial })
+    for i in 0..len {
+        if !r.iterate() { return .Null }
+        let (a, b) = match source {
+            .List(xs) => if second.is_empty() { (xs[i].clone(), Value.Null) } else { (Value.Int(i.to_i64()), xs[i].clone()) },
+            .Map(m) => {
+                let k = m.keys_view()[i]
+                (key_value(k), if second.is_empty() { Value.Null } else { m.lookup(k) ?? Value.Null })
+            },
+            _ => return invalid("iteration"),
+        }
+        r.locals.push(.{ name: first.clone(), value: move a })
+        if !second.is_empty() { r.locals.push(.{ name: second.clone(), value: move b }) }
+        let keep = r.eval_node(p, guard, d)
+        if exceptional(keep) || r.stopped.is_some() { return move keep }
+        if keep is .Bool(false) { r.restore(mark + 1); break }
+        if !(keep is .Bool(true)) { return invalid("expected bool condition") }
+        let next = r.eval_node(p, step, d)
+        r.restore(mark + 1)
+        r.locals[mark].value = move next
+    }
+    r.eval_node(p, result, d)
+}
+
+priv fn Runtime.call(mut r: Runtime, p: Program, id: ExprId, target: Option<ExprId>, function: str,
+                     args: [ExprId], d: u64) -> Value from {} {
+    let name = function.clone()
+    let member = target.is_some()
+    if p.refs.get_view(id) is .Some(ref) {
+        name = ref.name.clone()
+        member = ref.is_member
+    } else if target is .Some(t) && path_of(p.ast, t, 0) is .Some(prefix) &&
+              resolve_function(p.env, "$prefix.$function", false) is .Some(global) {
+        name = global.clone()
+        member = false
+    } else if resolve_function(p.env, name, member) is .Some(resolved) {
+        name = resolved.clone()
+    } else if !p.activation.functions.contains(name) { return unsupported(name) }
+    if name == "_?_:_" && args.len() == 3 {
+        let cond = r.eval_node(p, args[0], d)
+        if exceptional(cond) { return move cond }
+        let .Bool(b) = cond else { return unsupported(name) }
+        return r.eval_node(p, args[if b { 1 } else { 2 }], d)
+    }
+    if name == "@not_strictly_false" && args.len() == 1 {
+        return not_strictly_false(r.eval_node(p, args[0], d))
+    }
+    if args.len() == 2 {
+        if name is "_&&_" | "_||_" {
+            let a = r.eval_node(p, args[0], d)
+            let and_op = name == "_&&_"
+            if a is .Bool(x) && x != and_op { return move a }
+            return logic(and_op, a, r.eval_node(p, args[1], d))
+        }
+        if name == "cel.block" {
+            let .Some(e) = p.ast.get_view(args[0]) else { return invalid(name) }
+            let .List { elements, .. } = e.kind else { return invalid(name) }
+            for i in 0..elements.len() {
+                r.locals.push(.{ name: "@index$i", lazy: .Some(elements[i]), value: .Null })
+            }
+            return r.eval_node(p, args[1], d)
+        }
+        if name is "proto.getExt" | "proto.hasExt" {
+            let obj = r.eval_node(p, args[0], d)
+            if exceptional(obj) { return move obj }
+            let .Some(path) = path_of(p.ast, args[1], 0) else { return invalid(name) }
+            if obj is .Object(o) && p.env.messages.get_view(o.type_name) is .Some(schema) {
+                for n in resolve_candidates(p.env.options.container, path) {
+                    if schema.field(n) is .Some(f) && f.extension {
+                        return select_field(p.env, obj, n, name == "proto.hasExt", false)
+                    }
+                }
+            }
+            return err(.NoSuchField(move path))
+        }
+    }
+    let values: Vec<Value> = []
+    if member && target is .Some(t) {
+        let base = r.eval_node(p, t, d)
+        if exceptional(base) { return move base }
+        if args.len() == 1 && name is "or" | "orValue" {
+            if base is .Optional(.Some(v)) { return if name == "or" { base.clone() } else { v.get() } }
+            if !(base is .Optional(.None)) { return unsupported(name) }
+            let fallback = r.eval_node(p, args[0], d)
+            if name == "or" && !(fallback is .Optional(_) | .Error(_) | .Unknown(_)) { return unsupported(name) }
+            return move fallback
+        }
+        if name == "sortBy" && args.len() == 2 {
+            let .List(xs) = base else { return unsupported(name) }
+            let .Some(e) = p.ast.get_view(args[0]) else { return invalid(name) }
+            let .Ident(var_name) = e.kind else { return invalid(name) }
+            let keys: Vec<Value> = []
+            let mark = r.locals.len()
+            for x in xs {
+                if !r.iterate() { return .Null }
+                r.locals.push(.{ name: var_name.clone(), value: x.clone() })
+                let v = r.eval_node(p, args[1], d)
+                r.restore(mark)
+                if exceptional(v) || r.stopped.is_some() { return move v }
+                keys.push(move v)
+            }
+            return sort_values(xs, keys)
+        }
+        values.push(move base)
+    }
+    let failure = Value.Null
+    for arg in args {
+        let v = r.eval_node(p, arg, d)
+        if r.stopped.is_some() { return .Null }
+        if exceptional(v) { failure = merge_failure(failure, v) }
+        values.push(move v)
+    }
+    if exceptional(failure) { return move failure }
+    if p.activation.functions.len() > 0 {
+        if p.env.functions.get_view(name) is .Some(group) {
+            for decl in group.overloads {
+                if decl.is_member != member || decl.params.len() != values.len() { continue }
+                if p.refs.get_view(id) is .Some(ref) && !ref.overload_ids.contains(decl.id) { continue }
+                if p.activation.functions.lookup(decl.id) is .Some(f) {
+                    let ok = true
+                    for i in 0..values.len() {
+                        let ty = decl.params[i]
+                        if !(ty is .Dyn | .TypeParam(_) | .Any) && ty.type_name() != values[i].type_name() { ok = false }
+                    }
+                    if ok { return (f.invoke)(values).clone() }
+                }
+            }
+        }
+        if p.activation.functions.lookup(name) is .Some(f) { return (f.invoke)(values).clone() }
+    }
+    if name == "lists.range" && values.len() == 1 && values[0] is .Int(n) && n > 0 && n <= 1000000 && n.to_u64() > r.options.max_cost - r.cost {
+        r.stopped = .Some(.{ kind: .CostLimitExceeded(r.options.max_cost) })
+        return .Null
+    }
+    if !preflight(mut r,name,values) { return .Null }
+    builtin(p.env, name, values)
+}
+
+// Compound values are owned copies. Charge their contents as well as the
+// node itself so repeated concatenation or nested block slots cannot grow
+// exponentially under a linear visit budget.
+priv fn charge_contents(mut r: Runtime, v: Value, depth: u64) -> bool {
+    if depth >= 256 {
+        r.stopped = .Some(.{ kind: .DepthLimit(256) })
+        return false
+    }
+    match v {
+        .String(s) => return charge(mut r,s.len(),0),
+        .Bytes(bs) => return charge(mut r,bs.len(),0),
+        .Optional(.Some(x)) => return charge_contents(mut r,x.view(),depth+1),
+        .List(xs) => {
+            if !charge(mut r,xs.len(),0) { return false }
+            for x in xs { if !charge_contents(mut r,x,depth+1) { return false } }
+        },
+        .Map(m) => {
+            if !charge(mut r,m.len(),0) { return false }
+            for k in m.keys_view() {
+                if k is .String(s) && !charge(mut r,s.len(),0) { return false }
+                if m.get_view(k) is .Some(x) && !charge_contents(mut r,x,depth+1) { return false }
+            }
+        },
+        .Object(o) => {
+            if !charge(mut r,o.fields.len(),0) { return false }
+            for k in o.fields.keys_view() {
+                if o.fields.get_view(k) is .Some(x) && !charge_contents(mut r,x,depth+1) { return false }
+            }
+        },
+        _ => {},
+    }
+    true
+}
+
+priv fn charge_product(mut r: Runtime, n: u64, m: u64) -> bool {
+    if n > 0 && m > std.u64.MAX/n {
+        r.stopped = .Some(.{ kind: .CostLimitExceeded(r.options.max_cost) })
+        return false
+    }
+    charge(mut r,n*m,0)
+}
+
+// Preflight calls which can expand inputs or do quadratic work before
+// charge_contents sees the result.
+priv fn preflight(mut r: Runtime, name: str, args: [Value]) -> bool {
+    if args.len() == 0 { return true }
+    if args[0] is .String(s) {
+        if name is "replace" | "regex.replace" && args.len() >= 3 && args[2] is .String(repl) {
+            return charge_product(mut r,s.len()+1,repl.len())
+        }
+        if name is "matches" | "regex.extract" | "regex.extractAll" && args.len() == 2 && args[1] is .String(pattern) {
+            return charge_product(mut r,s.len()+1,pattern.len())
+        }
+    }
+    if args[0] is .List(xs) {
+        if name == "distinct" { return charge_product(mut r,xs.len(),xs.len()) }
+        if args.len() == 2 {
+            if name.starts_with("sets.") && args[1] is .List(ys) { return charge_product(mut r,xs.len(),ys.len()) }
+            if name == "join" && args[1] is .String(s) { return charge_product(mut r,xs.len(),s.len()) }
+        }
+    }
+    true
+}

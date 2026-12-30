@@ -1,0 +1,97 @@
+namespace cel
+
+// Decode only against descriptors explicitly registered by the caller. An
+// Any type URL is a name, never a location to fetch.
+priv fn unpack_any(env: Env, fields: Map<str,Value>, depth: u64) -> Value {
+    let .Some(.String(url)) = fields.lookup("type_url") else { return invalid("missing Any type URL") }
+    let parts = url.split("/")
+    if parts.len() < 2 { return invalid("invalid Any type URL") }
+    let .Bytes(bytes) = fields.lookup("value") ?? Value.Bytes([]) else { return invalid("Any bytes") }
+    wire_message(env,parts[parts.len()-1],bytes,depth+1)
+}
+
+priv fn wire_integer(bytes: [u8], mut pos: u64) -> Option<u64> {
+    let bits: u64 = 0
+    for i in 0..10 {
+        if pos >= bytes.len() { return .None }
+        let b = bytes[pos]
+        pos += 1
+        if i == 9 && b > 1 { return .None }
+        bits = bits | ((b & 127).to_u64() << (7*i))
+        if b < 128 { return .Some(bits) }
+    }
+    .None
+}
+
+priv fn wire_scalar(ty: Type, bits: u64, kind: u64) -> Value {
+    match ty {
+        .Int => .Int(bits.to_i64()), .Uint => .Uint(bits), .Bool => .Bool(bits != 0),
+        .Double if kind == 1 => .Double(std.f64.from_bits(bits)),
+        .Double if kind == 5 => .Double(std.f32.from_bits(bits.to_u32()).to_f64()),
+        .Enum(name) => .Enum { name: name.clone(), number: bits.to_i64() },
+        .Null if bits == 0 => .Null,
+        _ => invalid("unsupported wire scalar"),
+    }
+}
+
+priv fn wire_message(env: Env, name: str, bytes: [u8], depth: u64) -> Value {
+    if depth >= 64 { return err(.DepthLimit(64)) }
+    let .Some(schema) = env.messages.get_view(name) else { return invalid("unknown Any message type") }
+    let fields: Map<str,Value> = Map.new()
+    let pos: u64 = 0
+    while pos < bytes.len() {
+        let .Some(tag) = wire_integer(bytes,mut pos) else { return invalid("invalid protobuf tag") }
+        let number = tag >> 3
+        let kind = tag & 7
+        if number == 0 || number > 536870911 { return invalid("invalid field number") }
+        let bits: u64 = 0
+        let start = pos
+        if kind == 0 {
+            let .Some(n) = wire_integer(bytes,mut pos) else { return invalid("truncated varint") }
+            bits = n
+        } else if kind == 2 {
+            let .Some(len) = wire_integer(bytes,mut pos) else { return invalid("truncated length") }
+            if len > bytes.len()-pos { return invalid("truncated message") }
+            start = pos
+            pos += len
+        } else if kind == 1 || kind == 5 {
+            let n: u64 = if kind == 1 { 8 } else { 4 }
+            if n > bytes.len()-pos { return invalid("truncated fixed field") }
+            for i in 0..n { bits = bits | (bytes[pos+i].to_u64() << (i*8)) }
+            pos += n
+        } else { return invalid("unsupported wire type") }
+        for f in schema.fields {
+            if f.number != number { continue }
+            let ty = if f.ty is .List(inner) { inner.get() } else { f.ty.clone() }
+            let v = if kind == 2 {
+                let data = bytes[start..pos]
+                match ty {
+                    .String => if (try std.text.from_utf8_slice(data)) is .Ok(s) { Value.String(s.clone()) } else { return invalid("invalid UTF-8") },
+                    .Bytes => {
+                        let bs: Vec<u8> = []
+                        for b in data { bs.push(b) }
+                        Value.Bytes(move bs)
+                    },
+                    .Object(inner) => wire_message(env,inner,data,depth+1),
+                    .Timestamp | .Duration => wire_message(env,ty.type_name(),data,depth+1),
+                    .Any => {
+                        // An embedded Any can itself be opaque. Preserve its
+                        // wire bytes for equality until selected for unpacking.
+                        let bs: Vec<u8> = []
+                        for b in data { bs.push(b) }
+                        Value.Bytes(move bs)
+                    },
+                    _ => return invalid("unsupported length-delimited field"),
+                }
+            } else { wire_scalar(ty,bits,kind) }
+            if exceptional(v) { return move v }
+            if f.ty is .List(_) {
+                let .List(xs) = fields.remove(f.name) ?? Value.List([]) else { return invalid("repeated field") }
+                xs.push(move v)
+                fields.insert(f.name.clone(), .List(move xs))
+            } else { fields.insert(f.name.clone(), move v) }
+            break
+        }
+    }
+    build_message(env,schema,fields,depth)
+}

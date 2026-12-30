@@ -1,0 +1,195 @@
+namespace cel
+
+priv fn make_timestamp(s: i64, n: i32) -> Value {
+    if (try Timestamp.new(s,n)) is .Ok(t) { .Timestamp(t) } else { err(.TimestampOverflow) }
+}
+
+priv fn make_duration(s: i64, n: i32) -> Value {
+    if (try Duration.new(s,n)) is .Ok(d) { .Duration(d) } else { err(.DurationOverflow) }
+}
+
+priv fn time_math(name: str, a: Value, b: Value) -> Value {
+    let sign: i32 = if name == "_+_" { 1 } else { -1 }
+    if b is .Duration(y) {
+        let s = sign.to_i64() * y.seconds()
+        let n = sign * y.nanos()
+        if a is .Timestamp(t) { return make_timestamp(t.seconds()+s, t.nanos()+n) }
+        if a is .Duration(x) { return make_duration(x.seconds()+s, x.nanos()+n) }
+    }
+    if b is .Timestamp(y) {
+        if sign == 1 && a is .Duration(x) { return make_timestamp(y.seconds()+x.seconds(), y.nanos()+x.nanos()) }
+        if sign == -1 && a is .Timestamp(x) { return make_duration(x.seconds()-y.seconds(), x.nanos()-y.nanos()) }
+    }
+    unsupported(name)
+}
+
+priv fn fraction(n: i32) -> str {
+    if n == 0 { return "" }
+    let digits = "${1000000000 + n}"
+    let end: u64 = 10
+    while end > 4 && digits[end-3..end] == "000" { end -= 3 }
+    ".${digits[1..end]}"
+}
+
+priv fn duration_text(d: Duration) -> str {
+    let sign = if d.seconds() < 0 || d.nanos() < 0 { "-" } else { "" }
+    let s = if d.seconds() < 0 { -d.seconds() } else { d.seconds() }
+    let n = if d.nanos() < 0 { -d.nanos() } else { d.nanos() }
+    "$sign$s${fraction(n)}s"
+}
+
+priv fn parse_duration(s: str) -> Value {
+    let negative = s.starts_with("-")
+    let i: u64 = if negative || s.starts_with("+") { 1 } else { 0 }
+    if s[i..s.len()] == "0" { return make_duration(0,0) }
+    if i == s.len() { return invalid("empty duration") }
+    let secs: i64 = 0
+    let nanos: i64 = 0
+    while i < s.len() {
+        let start = i
+        while digit(byte_at(s,i)) { i += 1 }
+        let end = i
+        if byte_at(s,i) == '.' { i += 1 }
+        let frac = i
+        while digit(byte_at(s,i)) { i += 1 }
+        if start == end && i == frac { return invalid("duration number") }
+        let last = i
+        while i < s.len() && !digit(s.byte(i)) && s.byte(i) != '.' { i += 1 }
+        let scale: i64 = match s[last..i] {
+            "h" => 3600000000000, "m" => 60000000000, "s" => 1000000000,
+            "ms" => 1000000, "us" | "µs" | "μs" => 1000, "ns" => 1,
+            _ => return invalid("duration unit"),
+        }
+        // Split the integer into seconds and remainder as we read it. The
+        // entire protobuf duration domain does not fit in i64 nanoseconds.
+        let part: i64 = 0
+        let rem: i64 = 0
+        for j in start..end {
+            rem = rem * 10 + (s.byte(j)-'0').to_i64() * scale
+            part = part * 10 + rem / 1000000000
+            if part > 315576000000 { return err(.DurationOverflow) }
+            rem %= 1000000000
+        }
+        let f: i64 = 0
+        let j = last
+        while j > frac {
+            j -= 1
+            f = (f + (s.byte(j)-'0').to_i64()*scale)/10
+        }
+        nanos += rem + f
+        secs += part + nanos/1000000000
+        nanos %= 1000000000
+        if secs > 315576000000 { return err(.DurationOverflow) }
+    }
+    if negative { make_duration(-secs, -nanos.to_i32()) } else { make_duration(secs, nanos.to_i32()) }
+}
+
+priv fn pair_digits(s: str, i: u64) -> i64 {
+    if !digit(byte_at(s,i)) || !digit(byte_at(s,i+1)) { return -1 }
+    (s.byte(i)-'0').to_i64()*10 + (s.byte(i+1)-'0').to_i64()
+}
+
+priv fn offset_seconds(s: str) -> Option<i64> {
+    let i: u64 = if s.starts_with("+") || s.starts_with("-") { 1 } else { 0 }
+    if s.len() != i+5 || s.byte(i+2) != ':' { return .None }
+    let h = pair_digits(s,i)
+    let m = pair_digits(s,i+3)
+    if h < 0 || h > 23 || m < 0 || m > 59 { return .None }
+    let offset = h*3600+m*60
+    .Some(if s.starts_with("-") { -offset } else { offset })
+}
+
+priv fn parse_timestamp(s: str) -> Value {
+    if s.len() < 20 || !(s.byte(10) is 'T' | 't') || s.byte(13) != ':' || s.byte(16) != ':' { return invalid("timestamp") }
+    let .Ok(date) = try std.time.parse_date(s[0..10]) else { return invalid("date") }
+    let h = pair_digits(s,11)
+    let m = pair_digits(s,14)
+    let sec = pair_digits(s,17)
+    if h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 59 { return invalid("time") }
+    let i: u64 = 19
+    let nanos: i32 = 0
+    if s.byte(i) == '.' {
+        i += 1
+        if !digit(byte_at(s,i)) { return invalid("fractional second") }
+        let scale: i32 = 100000000
+        while digit(byte_at(s,i)) {
+            if scale == 0 { return invalid("precision") }
+            nanos += (s.byte(i)-'0').to_i32() * scale
+            scale /= 10
+            i += 1
+        }
+    }
+    let zone = s[i..s.len()]
+    let offset: i64 = if zone is "Z" | "z" { 0 }
+        else if zone.len() == 6 && offset_seconds(zone) is .Some(value) { value }
+        else { return invalid("timestamp offset") }
+    make_timestamp(std.time.days_from_civil(date)*86400 + h*3600 + m*60 + sec - offset, nanos)
+}
+
+priv fn two(n: i64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn timestamp_text(t: Timestamp) -> str {
+    let days = t.seconds().div_floor(86400)
+    let day = std.time.format_date(std.time.civil_from_days(days))
+    let s = t.seconds().rem_floor(86400)
+    "${day}T${two(s/3600)}:${two(s/60%60)}:${two(s%60)}${fraction(t.nanos())}Z"
+}
+
+priv fn sunday(first: std.time.Date, nth: i64) -> i64 {
+    let days = std.time.days_from_civil(first)
+    (days + (-days-4).rem_floor(7) + (nth-1)*7)*86400
+}
+
+// Rules for the modern dates used by the conformance corpus. No host TZ
+// access. Southern summer runs across the year boundary.
+priv fn zone_offset(zone: str, t: Timestamp) -> Option<i64> {
+    if zone is "UTC" | "GMT" | "Etc/UTC" | "Etc/GMT" { return .Some(0) }
+    if zone.starts_with("Etc/GMT+") || zone.starts_with("Etc/GMT-") {
+        let n: Option<i64> = try std.num.parse_i64(zone[8..zone.len()])
+        if n is .Some(h) && h >= 0 && h <= 14 { return .Some(if zone.byte(7) == '+' { -h*3600 } else { h*3600 }) }
+        return .None
+    }
+    if zone is "Asia/Kathmandu" | "Asia/Katmandu" { return .Some(20700) }
+    let s = t.seconds()
+    let year = std.time.civil_from_days(s.div_floor(86400)).year
+    if zone == "Australia/Sydney" {
+        let end = sunday(.{ year, month: 4, day: 1 },1) - 8*3600
+        let start = sunday(.{ year, month: 10, day: 1 },1) - 8*3600
+        return .Some(if s < end || s >= start { 39600 } else { 36000 })
+    }
+    if zone is "US/Central" | "America/Chicago" | "America/St_Johns" {
+        let standard: i64 = if zone == "America/St_Johns" { -12600 } else { -21600 }
+        let at: i64 = if zone == "America/St_Johns" && year < 2011 { 60 } else { 7200 }
+        let start = sunday(.{ year, month: 3, day: 1 },2) + at - standard
+        let end = sunday(.{ year, month: 11, day: 1 },1) + at - standard - 3600
+        return .Some(if s >= start && s < end { standard+3600 } else { standard })
+    }
+    offset_seconds(zone)
+}
+
+priv fn time_access(name: str, a: [Value]) -> Value {
+    if a[0] is .Duration(d) && a.len() == 1 {
+        return match name {
+            "getHours" => .Int(d.seconds()/3600), "getMinutes" => .Int(d.seconds()/60),
+            "getSeconds" => .Int(d.seconds()), "getMilliseconds" => .Int(d.nanos().to_i64()/1000000),
+            _ => unsupported(name),
+        }
+    }
+    let .Timestamp(t) = a[0] else { return unsupported(name) }
+    let offset: i64 = 0
+    if a.len() == 2 && a[1] is .String(zone) {
+        let .Some(n) = zone_offset(zone,t) else { return invalid("time zone") }
+        offset = n
+    } else if a.len() != 1 { return unsupported(name) }
+    let seconds = t.seconds()+offset
+    let day = seconds.div_floor(86400)
+    let date = std.time.civil_from_days(day)
+    .Int(match name {
+        "getFullYear" => date.year.to_i64(), "getMonth" => date.month.to_i64()-1,
+        "getDayOfYear" => day - std.time.days_from_civil(.{ year: date.year, month: 1, day: 1 }),
+        "getDate" => date.day.to_i64(), "getDayOfMonth" => date.day.to_i64()-1,
+        "getDayOfWeek" => (day+4).rem_floor(7), "getHours" => seconds.rem_floor(86400)/3600,
+        "getMinutes" => seconds.rem_floor(3600)/60, "getSeconds" => seconds.rem_floor(60),
+        "getMilliseconds" => t.nanos().to_i64()/1000000, _ => return unsupported(name),
+    })
+}

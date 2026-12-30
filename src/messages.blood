@@ -13,9 +13,10 @@ priv fn default_field(ty: Type) -> Value {
 
 priv fn present(schema: MessageSchema, f: FieldSchema, v: Value) -> bool {
     let ty = f.field_type()
-    if ty is .List(_) | .Map(_,_) { return !zero(v) }
+    // A singular Struct or ListValue retains presence even when empty.
+    if ty is .List(_) | .Map(_,_) { return f.ty is .Object(_) || f.explicit_presence || !f.oneof.is_empty() || !zero(v) }
     if ty is .Wrapper(_) | .Object(_) | .Duration | .Timestamp | .Any { return !(v is .Null) }
-    schema.proto2 || f.explicit_presence || !f.oneof.is_empty() || ty is .Dyn | .Null || !zero(v)
+    schema.proto2 || f.explicit_presence || !f.oneof.is_empty() || ty is .Dyn || !zero(v)
 }
 
 priv fn select_field(env: Env, base: Value, name: str, test_only: bool, opt: bool) -> Value {
@@ -68,6 +69,12 @@ priv fn proto_json(v: Value) -> Value {
     }
 }
 
+// Null clears a protobuf message field. Value, Any and NullValue can
+// themselves represent null and must keep their collection entries.
+priv fn clears_message(ty: Type, v: Value) -> bool {
+    v is .Null && ty is .Wrapper(_) | .Object(_) | .Timestamp | .Duration
+}
+
 priv fn field_value(ty: Type, v: Value, narrow: bool, narrow_key: bool) -> Value {
     if exceptional(v) { return v.clone() }
     match ty {
@@ -78,6 +85,7 @@ priv fn field_value(ty: Type, v: Value, narrow: bool, narrow_key: bool) -> Value
             let .List(xs) = v else { return invalid("expected repeated field") }
             let out: Vec<Value> = []
             for x in xs {
+                if clears_message(inner.view(),x) { continue }
                 let item = field_value(inner.view(), x, narrow, false)
                 if exceptional(item) { return move item }
                 out.push(move item)
@@ -91,6 +99,7 @@ priv fn field_value(ty: Type, v: Value, narrow: bool, narrow_key: bool) -> Value
                 let key = field_value(kt.view(),key_value(k),narrow_key,false)
                 if exceptional(key) { return move key }
                 if m.get_view(k) is .Some(x) {
+                    if clears_message(vt.view(),x) { continue }
                     let item = field_value(vt.view(),x,narrow,false)
                     if exceptional(item) { return move item }
                     out.insert(k.clone(), move item)
@@ -123,7 +132,7 @@ priv fn build_message(env: Env, schema: MessageSchema, m: Map<str, Value>, depth
         let .Some(f) = schema.field(k) else { return err(.NoSuchField(k.clone())) }
         let .Some(x) = m.get_view(k) else { return err(.NoSuchField(k.clone())) }
         let ty = f.field_type()
-        if x is .Null && ty is .Wrapper(_) | .Object(_) | .Timestamp | .Duration | .Any { continue }
+        if clears_message(ty,x) || (x is .Null && ty is .Any) { continue }
         if !f.oneof.is_empty() && !groups.insert(f.oneof.clone()) { return invalid("multiple fields in oneof") }
         let v = field_value(ty, x, f.narrow, f.narrow_key)
         if exceptional(v) { return move v }

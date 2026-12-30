@@ -1,0 +1,273 @@
+namespace cel
+
+// SimpleTest result equality is stricter than CEL's ==. Preserve numeric
+// tags (also inside aggregates), compare maps by key and allow NaN results.
+priv fn suite_equal(a: Value, b: Value) -> bool {
+    if a.type_name() != b.type_name() { return false }
+    match a {
+        .Double(d) if d.is_nan() => b is .Double(x) && x.is_nan(),
+        .List(xs) => {
+            let .List(ys) = b else { return false }
+            if xs.len() != ys.len() { return false }
+            for i in 0..xs.len() { if !suite_equal(xs[i],ys[i]) { return false } }
+            true
+        },
+        .Map(x) => {
+            let .Map(y) = b else { return false }
+            if x.len() != y.len() { return false }
+            for k in x.keys_view() {
+                let .Some(v) = x.get_view(k) else { return false }
+                let .Some(w) = y.get_view(k) else { return false }
+                if !suite_equal(v,w) { return false }
+                if k is .Int(_) | .Uint(_) {
+                    let exact = false
+                    for key in y.keys_view() {
+                        if key == k && key_value(key).type_name() == key_value(k).type_name() { exact = true; break }
+                    }
+                    if !exact { return false }
+                }
+            }
+            true
+        },
+        .Object(x) => {
+            let .Object(y) = b else { return false }
+            if x.fields.len() != y.fields.len() { return false }
+            for k in x.fields.keys_view() {
+                let .Some(v) = x.fields.get_view(k) else { return false }
+                let .Some(w) = y.fields.get_view(k) else { return false }
+                if !suite_equal(v,w) { return false }
+            }
+            true
+        },
+        .Unknown(x) => {
+            let .Unknown(y) = b else { return false }
+            if x.ids.len() != y.ids.len() { return false }
+            for id in x.ids { if !y.ids.contains(id) { return false } }
+            true
+        },
+        _ => cel_eq(a,b),
+    }
+}
+
+priv fn suite_display(x: Value) -> str {
+    if x is .Error(e) { return "$e" }
+    if x is .Object(o) {
+        let fields: Vec<str> = []
+        for k in o.fields.keys_view() {
+            if o.fields.get_view(k) is .Some(v) { fields.push("$k=${suite_display(v)}") }
+        }
+        let body = std.text.join(fields,", ")
+        return "${o.type_name}{$body}"
+    }
+    let body = display_value(x) ?? ""
+    "${x.type_name()}($body)"
+}
+
+priv fn suite_match(env: Env, t: ProtoNode, got: Value) -> str fails { std.Malformed } {
+    // The service matches the presence of an evaluation error. Diagnostic
+    // strings are implementation-specific (plumbing even uses "foo").
+    let alternatives = proto_find_field(t,"any_eval_errors")
+    if alternatives is .Some(sets) && proto_find_field(sets,"errors").is_none() {
+        return "empty error alternatives"
+    }
+    if proto_find_field(t,"eval_error").is_some() || alternatives.is_some() {
+        if got is .Error(e) && !(e.kind is .DepthLimit(_) | .CostLimitExceeded(_)) { return "" }
+        return "expected evaluation error, got ${suite_display(got)}"
+    }
+    if proto_find_field(t,"any_unknowns") is .Some(sets) {
+        for set in sets.children {
+            if set.name != "unknowns" { fail std.Malformed { at: set.at } }
+            if suite_equal(got,.Unknown(proto_unknown(set)?)) { return "" }
+        }
+        return "no matching unknown set, got ${suite_display(got)}"
+    }
+    let want = if proto_find_field(t,"unknown") is .Some(u) { Value.Unknown(proto_unknown(u)?) }
+        else if proto_find_field(t,"value") is .Some(v) { proto_value(env,v)? }
+        else if proto_find_field(t,"typed_result") is .Some(r) { proto_value(env,proto_required(r,"result")?)? }
+        else { Value.Bool(true) }
+    if suite_equal(got,want) { return "" }
+    "expected ${suite_display(want)}, got ${suite_display(got)}"
+}
+
+priv fn suite_case(base: Env, t: ProtoNode) -> str fails { std.Malformed } {
+    if proto_find_field(t,"expr").is_none() { return "missing expression" }
+    let env = base.clone()
+    env.options.container = proto_attr(t,"container")
+    let a = Activation.new()
+    for f in t.children {
+        match f.name {
+            "type_env" => proto_decl(mut env,f)?,
+            "bindings" => a.variables.insert(proto_attr(f,"key"),proto_binding(env,proto_required(f,"value")?)?),
+            "name" | "description" | "expr" | "disable_macros" | "disable_check" | "check_only" |
+            "container" | "locale" | "value" | "eval_error" | "any_eval_errors" | "unknown" | "any_unknowns" | "typed_result" => {},
+            _ => return "unrecognized SimpleTest field ${f.name}",
+        }
+    }
+    let macros = proto_attr(t,"disable_macros") != "true"
+    let parsed = try parse_with_options(proto_attr(t,"expr"), .{
+        standard_macros: macros, macros2: macros, bindings: macros, block: macros, optional_macros: macros,
+    })
+    let .Ok(tree) = parsed else {
+        if parsed is .Err(e) { return "$e" }
+        return "missing syntax tree"
+    }
+    if proto_attr(t,"disable_check") == "true" {
+        if proto_attr(t,"check_only") == "true" || proto_find_field(t,"typed_result").is_some() { return "missing check phase" }
+        let got = match try env.eval_parsed(tree,a) { .Ok(v) => v.clone(), .Err(e) => Value.Error(e.clone()) }
+        return suite_match(env,t,got)?
+    }
+    let checked = try env.check(tree.clone())
+    let .Ok(expr) = checked else {
+        // SimpleTest has no check_error matcher. A requested overload
+        // diagnostic must name the rejected function, and evaluation
+        // of the parsed expression must independently reject it too.
+        if checked is .Err(e) {
+            if e.kind is .UnknownOverload(name) && proto_find_field(t,"eval_error") is .Some(expected) {
+                for status in expected.children {
+                    if proto_attr(status,"message").starts_with("found no matching overload for '$name' applied to ") &&
+                       (try env.eval_parsed(tree,a)) is .Err(runtime) && runtime.kind == .UnknownOverload(name.clone()) {
+                        return ""
+                    }
+                }
+            }
+            return "$e"
+        }
+        return "missing checked expression"
+    }
+    if proto_find_field(t,"typed_result") is .Some(r) {
+        let want = proto_type(proto_required(r,"deduced_type")?)?
+        let .Some(ty) = expr.type_map.get_view(expr.root) else { return "missing deduced type" }
+        if ty != want { return "expected type ${format_type(want)}, got ${format_type(ty)}" }
+    }
+    if proto_attr(t,"check_only") == "true" { return "" }
+    let got = match try env.eval(expr,a) { .Ok(v) => v.clone(), .Err(e) => Value.Error(e.clone()) }
+    suite_match(env,t,got)?
+}
+
+priv fn suite_run(env: Env, suite: str, src: str, mut failures: str) -> (u64,u64) {
+    let parsed = try proto_parse(src)
+    let .Ok(root) = parsed else {
+        if parsed is .Err(e) { failures.push("$suite malformed textproto at byte ${e.at}\n") }
+        return (0,0)
+    }
+    // The name inside type_deduction.textproto is plural upstream.
+    let expected_name = if suite == "type_deduction" { "type_deductions" } else { suite.clone() }
+    if proto_attr(root,"name") != expected_name { failures.push("$suite has the wrong file name\n") }
+    let count: u64 = 0
+    let passed: u64 = 0
+    for section in root.children {
+        if section.name != "section" { continue }
+        let group = proto_attr(section,"name")
+        if suite == "enums" && group is "strong_proto2" | "strong_proto3" { continue }
+        for t in section.children {
+            if t.name != "test" { continue }
+            let test_name = proto_attr(t,"name")
+            let path = "$suite/$group/$test_name"
+            // Match the manifest by full path. The case of the same name
+            // in basic/variables is enabled at this revision.
+            if path == "basic/functions/unbound_is_runtime_error" { continue }
+            count += 1
+            let reason = match try suite_case(env,t) {
+                .Ok(msg) => msg.clone(), .Err(e) => "malformed fixture at byte ${e.at}",
+            }
+            if reason.is_empty() { passed += 1 }
+            else {
+                let source = proto_attr(t,"expr")
+                failures.push("$path ($source) — $reason\n")
+            }
+        }
+    }
+    (count,passed)
+}
+
+test "official CEL conformance across all 33 suites" {
+    provide { std.sys.Host } {
+        let suites: Vec<(str,u64)> = [
+            ("basic",42), ("bindings_ext",8), ("block_ext",37), ("comparisons",524),
+            ("conversions",109), ("dynamic",226), ("encoders_ext",4), ("enums",39),
+            ("fields",60), ("fp_math",30), ("integer_math",64), ("lists",39),
+            ("lists_ext",52), ("logic",30), ("macros",44), ("macros2",46),
+            ("math_ext",199), ("namespace",14), ("network_ext",69), ("optionals",112),
+            ("parse",219), ("plumbing",5), ("proto2",118), ("proto2_ext",18),
+            ("proto3",129), ("regex_ext",56), ("sets_ext",112), ("string",51),
+            ("string_ext",216), ("timestamps",94), ("type_deduction",106), ("unknowns",0), ("wrappers",51),
+        ]
+        let env = fixture_env()
+        let dir = "testdata/conformance"
+        let files: Set<str> = Set.new()
+        for f in std.sys.Fs.list(dir)? {
+            if f.name.ends_with(".textproto") { let _ = files.insert(f.name.clone()) }
+        }
+        assert files.len() == 33 && suites.len() == 33
+        let total: u64 = 0
+        let passed: u64 = 0
+        let failures = ""
+        for (suite,expected) in suites {
+            let file = "$suite.textproto"
+            assert files.remove(file)
+            let src = std.sys.Fs.read_text("$dir/$file")?
+            let (n,ok) = suite_run(env,suite,src,mut failures)
+            total += n
+            passed += ok
+            if n != expected || ok != n { failures.push("$suite passed $ok/$n, expected $expected\n") }
+        }
+        if !failures.is_empty() { std.r#test.fail_msg("$passed/$total\n$failures") }
+        assert total == 2923 && passed == 2923
+    }
+}
+
+test "SimpleTest matchers and bindings absent from the pinned examples" {
+    let env = fixture_env()
+    for source in [
+        r#"expr:"x" disable_check:true bindings{key:"x" value{unknown{exprs:[7,8]}}} unknown{exprs:8 exprs:7}"#,
+        r#"expr:"x" disable_check:true bindings{key:"x" value{unknown{exprs:7}}} any_unknowns{unknowns{exprs:4} unknowns{exprs:7}}"#,
+        r#"expr:"x" disable_check:true bindings{key:"x" value{error{errors{message:"bad"}}}} any_eval_errors{errors{errors{message:"bad"}}}"#,
+        r#"expr:"x" disable_check:true bindings{key:"x" value{value{enum_value{type:"cel.expr.conformance.proto2.GlobalEnum" value:1}}}} value{int64_value:1}"#,
+        r#"expr:"[1].exists(x, true)" disable_macros:true disable_check:true eval_error{}"#,
+        r#"expr:"double('NaN')" value{double_value:nan}"#,
+        r#"expr:"1 / 0" check_only:true typed_result{deduced_type{primitive:INT64}}"#,
+    ] {
+        let reason = suite_case(env,proto_parse(source)?)?
+        if !reason.is_empty() { std.r#test.fail_msg("$source — $reason") }
+    }
+    for source in [
+        r#"expr:"x" disable_check:true bindings{key:"x" value{unknown{exprs:7}}} unknown{exprs:4}"#,
+        r#"expr:"unknownVariable" eval_error{}"#,
+        r#"expr:"1" any_eval_errors{errors{}}"#,
+        r#"expr:"1 / 0" any_eval_errors{}"#,
+        r#"expr:"[1]" value{list_value{values{uint64_value:1}}}"#,
+        r#"expr:"1" typed_result{deduced_type{primitive:INT64} result{int64_value:2}}"#,
+        r#"expr:"1" typed_result{deduced_type{primitive:DOUBLE} result{int64_value:1}}"#,
+    ] { assert !suite_case(env,proto_parse(source)?)?.is_empty() }
+    assert (try proto_parse("test { expr: 'unterminated")).is_err()
+    assert (try proto_parse("test { expr: 'ok'")).is_err()
+}
+
+test "namespace fixtures resolve absolute and shadowed references in the checked AST" {
+    provide { std.sys.Host } {
+        let root = proto_parse(std.sys.Fs.read_text("testdata/conformance/namespace.textproto")?)?
+        let count: u64 = 0
+        for section in root.children {
+            for t in section.children {
+                if t.name != "test" { continue }
+                let env = Env.with_options(.{ container: proto_attr(t,"container") })
+                for d in t.children { if d.name == "type_env" { proto_decl(mut env,d)? } }
+                let input = proto_attr(t,"expr")
+                let tree = env.compile(input)?
+                let expected = if input == ".y" { Type.String } else { Type.Bool }
+                assert tree.type_map.lookup(tree.root) == .Some(expected)
+                if input == "y" {
+                    assert tree.ref_map.get_view(tree.root) is .Some(r) && r.name == "${env.options.container}.y"
+                }
+                if input == ".y" { assert tree.ref_map.get_view(tree.root) is .Some(r) && r.name == "y" }
+                if input.contains("exists(y, y.z") {
+                    for id in tree.ref_map.keys_view() {
+                        assert tree.ref_map.get_view(id) is .Some(r) && !r.name.ends_with(".z")
+                    }
+                }
+                count += 1
+            }
+        }
+        assert count == 14
+    }
+}

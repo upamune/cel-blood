@@ -1,0 +1,156 @@
+namespace cel
+
+// Field order and wire numbers follow proto{2,3}/test_all_types.proto and
+// proto2/test_all_types_extensions.proto at cel-conformance 20cde09.
+priv fn fixture_type(msg: str, kind: str) -> Type {
+    match kind {
+        "int32" | "int64" | "sint32" | "sint64" | "sfixed32" | "sfixed64" | "enum" => .Int,
+        "uint32" | "uint64" | "fixed32" | "fixed64" => .Uint,
+        "float" | "double" => .Double, "bool" => .Bool, "string" => .String, "bytes" => .Bytes,
+        "message" => .Object("$msg.NestedMessage"),
+        "any" => .Any, "duration" => .Duration, "timestamp" => .Timestamp,
+        "value" => .Dyn, "null_value" => .Null,
+        "struct" => map_of(.String,.Dyn), "list_value" => list_of(.Dyn),
+        "int32_wrapper" | "int64_wrapper" => wrapper_of(.Int),
+        "uint32_wrapper" | "uint64_wrapper" => wrapper_of(.Uint),
+        "float_wrapper" | "double_wrapper" => wrapper_of(.Double),
+        "string_wrapper" => wrapper_of(.String), "bool_wrapper" => wrapper_of(.Bool),
+        "bytes_wrapper" => wrapper_of(.Bytes),
+        _ => .Object(kind.clone()),
+    }
+}
+
+priv fn fixture_narrow(kind: str) -> bool {
+    kind.ends_with("32") || kind.ends_with("32_wrapper") || kind is "enum" | "float" | "float_wrapper"
+}
+
+priv fn proto2_default(kind: str) -> Option<Value> {
+    match kind {
+        "int32" => .Some(.Int(-32)), "int64" => .Some(.Int(-64)),
+        "uint32" => .Some(.Uint(32)), "uint64" => .Some(.Uint(64)),
+        "float" => .Some(.Double(3.0)), "double" => .Some(.Double(6.4)),
+        "bool" => .Some(.Bool(true)), "string" => .Some(.String("empty")),
+        "bytes" => .Some(.Bytes(std.bytes.of_str("none"))),
+        _ => .None,
+    }
+}
+
+priv fn fixture_maps(mut fields: Vec<FieldSchema>, msg: str) {
+    let keys = ["bool","int32","int64","uint32","uint64","string"]
+    let values = ["bool","string","bytes","int32","int64","uint32","uint64","float","double","enum","message",
+                  "duration","timestamp","null_value","any","struct","value","list_value","int64_wrapper",
+                  "int32_wrapper","double_wrapper","float_wrapper","uint64_wrapper","uint32_wrapper",
+                  "string_wrapper","bool_wrapper","bytes_wrapper"]
+    // The original scalar tags skip 100..199 and reserve 61 for string/string.
+    let tag: u64 = 63
+    for i in 0..keys.len() {
+        let k = keys[i]
+        for j in 0..values.len() {
+            let v = values[j]
+            let number = if j >= 14 { 246 + i*13 + j-14 }
+                else if j >= 11 { 228 + i*3 + j-11 }
+                else if k == "string" && v == "string" { 61 }
+                else {
+                    let n = tag
+                    tag += 1
+                    if tag == 100 { tag = 200 }
+                    n
+                }
+            fields.push(.{ name: "map_${k}_$v", number, ty: map_of(fixture_type(msg,k),fixture_type(msg,v)),
+                           narrow_key: fixture_narrow(k), narrow: fixture_narrow(v) })
+        }
+    }
+}
+
+priv fn fixture_extensions(mut env: Env, mut fields: Vec<FieldSchema>, pkg: str, msg: str) {
+    let scope = "$pkg.Proto2ExtensionScopedMessage"
+    env.add_message(.{ name: scope.clone(), proto2: true })
+    env.add_message(.{ name: "$pkg.TestRequired", proto2: true, fields: [
+        .{ name: "required_int32", number: 1, ty: .Int, narrow: true },
+    ] })
+    env.add_message(.{ name: "$msg.NestedGroup", proto2: true, fields: [
+        .{ name: "single_id", number: 404, ty: .Int, narrow: true },
+        .{ name: "single_name", number: 405, ty: .String },
+    ] })
+    fields.push(.{ name: "nestedgroup", number: 403, ty: .Object("$msg.NestedGroup") })
+    fields.push(.{ name: "$pkg.int32_ext", number: 1000, extension: true, ty: .Int, narrow: true })
+    fields.push(.{ name: "$pkg.nested_ext", number: 1001, extension: true, ty: .Object(msg.clone()) })
+    fields.push(.{ name: "$pkg.test_all_types_ext", number: 1002, extension: true, ty: .Object(msg.clone()) })
+    fields.push(.{ name: "$pkg.nested_enum_ext", number: 1003, extension: true, ty: .Int, narrow: true })
+    fields.push(.{ name: "$pkg.repeated_test_all_types", number: 1004, extension: true, ty: list_of(.Object(msg.clone())) })
+    fields.push(.{ name: "$scope.int64_ext", number: 1005, extension: true, ty: .Int })
+    fields.push(.{ name: "$scope.message_scoped_nested_ext", number: 1006, extension: true, ty: .Object(msg.clone()) })
+    fields.push(.{ name: "$scope.nested_enum_ext", number: 1007, extension: true, ty: .Int, narrow: true })
+    fields.push(.{ name: "$scope.message_scoped_repeated_test_all_types", number: 1008, extension: true,
+                   ty: list_of(.Object(msg.clone())) })
+}
+
+priv fn fixture_schema(mut env: Env, pkg: str, proto2: bool) {
+    let msg = "$pkg.TestAllTypes"
+    let nested = "$pkg.NestedTestAllTypes"
+    env.add_enum(.{ name: "$pkg.GlobalEnum", values: [("GOO",0),("GAR",1),("GAZ",2)] })
+    env.add_enum(.{ name: "$msg.NestedEnum", values: [("FOO",0),("BAR",1),("BAZ",2)] })
+    env.add_message(.{ name: "$msg.NestedMessage", proto2, fields: [.{ name: "bb", number: 1, ty: .Int, narrow: true }] })
+    env.add_message(.{ name: nested.clone(), proto2, fields: [
+        .{ name: "child", number: 1, ty: .Object(nested.clone()) },
+        .{ name: "payload", number: 2, ty: .Object(msg.clone()) },
+    ] })
+    let fields: Vec<FieldSchema> = [
+        .{ name: "in", number: 18, ty: .Bool },
+        .{ name: "single_nested_message", number: 21, ty: .Object("$msg.NestedMessage"), oneof: "nested_type" },
+        .{ name: "single_nested_enum", number: 22, ty: .Int, narrow: true, oneof: "nested_type",
+           default_value: if proto2 { .Some(.Int(1)) } else { .None } },
+        .{ name: "standalone_message", number: 23, ty: .Object("$msg.NestedMessage") },
+        .{ name: "standalone_enum", number: 24, ty: .Int, narrow: true },
+        .{ name: "repeated_nested_message", number: 51, ty: list_of(.Object("$msg.NestedMessage")) },
+        .{ name: "repeated_nested_enum", number: 52, ty: list_of(.Int), narrow: true },
+        .{ name: "repeated_string_piece", number: 53, ty: list_of(.String) },
+        .{ name: "repeated_cord", number: 54, ty: list_of(.String) },
+        .{ name: "repeated_lazy_message", number: 55, ty: list_of(.Object("$msg.NestedMessage")) },
+        .{ name: "map_int64_nested_type", number: 62, ty: map_of(.Int,.Object(nested.clone())) },
+        .{ name: "optional_null_value", number: 116, ty: .Null, explicit_presence: true },
+        .{ name: "field_mask", number: 117, ty: .Object("google.protobuf.FieldMask") },
+        .{ name: "empty", number: 118, ty: .Object("google.protobuf.Empty") },
+        .{ name: "oneof_type", number: 400, ty: .Object(nested.clone()), oneof: "kind" },
+        .{ name: "oneof_msg", number: 401, ty: .Object("$msg.NestedMessage"), oneof: "kind" },
+        .{ name: "oneof_bool", number: 402, ty: .Bool, oneof: "kind" },
+    ]
+    if proto2 { fixture_extensions(mut env,mut fields,pkg,msg) }
+    else {
+        fields.push(.{ name: "optional_bool", number: 16, ty: .Bool, explicit_presence: true })
+        fields.push(.{ name: "optional_string", number: 17, ty: .String, explicit_presence: true })
+    }
+    let scalars = ["int32","int64","uint32","uint64","sint32","sint64","fixed32","fixed64","sfixed32","sfixed64",
+                   "float","double","bool","string","bytes"]
+    for i in 0..scalars.len() {
+        let k = scalars[i]
+        fields.push(.{ name: "single_$k", number: 1+i, ty: fixture_type(msg,k), narrow: fixture_narrow(k),
+                       default_value: if proto2 { proto2_default(k) } else { .None } })
+        fields.push(.{ name: "repeated_$k", number: 31+i, ty: list_of(fixture_type(msg,k)), narrow: fixture_narrow(k) })
+    }
+    let known = ["any","duration","timestamp","struct","value","int64_wrapper","int32_wrapper","double_wrapper",
+                 "float_wrapper","uint64_wrapper","uint32_wrapper","string_wrapper","bool_wrapper","bytes_wrapper",
+                 "list_value","null_value"]
+    for i in 0..known.len() {
+        let k = known[i]
+        let name = if i >= 14 { k.clone() } else { "single_$k" }
+        let ty = match k {
+            "struct" => Type.Object("google.protobuf.Struct"), "list_value" => Type.Object("google.protobuf.ListValue"),
+            _ => fixture_type(msg,k),
+        }
+        fields.push(.{ name: move name, number: 100+i, ty: move ty, narrow: fixture_narrow(k) })
+        fields.push(.{ name: "repeated_$k", number: 120+i, ty: list_of(fixture_type(msg,k)), narrow: fixture_narrow(k) })
+    }
+    let reserved = ["as","break","const","continue","else","for","function","if","import","let","loop","package",
+                    "namespace","return","var","void","while"]
+    for i in 0..reserved.len() { fields.push(.{ name: reserved[i].clone(), number: 500+i, ty: .Bool }) }
+    fixture_maps(mut fields,msg)
+    env.add_message(.{ name: move msg, proto2, fields: move fields })
+}
+
+priv fn fixture_env() -> Env {
+    let env = Env.standard()
+    fixture_schema(mut env,"cel.expr.conformance.proto2",true)
+    fixture_schema(mut env,"cel.expr.conformance.proto3",false)
+    env
+}

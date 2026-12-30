@@ -110,7 +110,7 @@ test "invalid inputs return errors without traps" {
     let env = Env.standard()
     for s in ["-9223372036854775808 % -1","-9223372036854775808 / -1","-(-9223372036854775808)",
               "18446744073709551615u+1u", "1%0", "1u/0u", "int(double('NaN'))", "uint(-1)",
-              "int(9223372036854775808.0)", "string(b'\\xff')","'é'.substring(-1)", "cidr('::1/129')",
+              "int(-9223372036854775808.0)", "int(9223372036854775808.0)", "string(b'\\xff')","'é'.substring(-1)", "cidr('::1/129')",
               "ip('::ffff:192.168.1.1')", "duration('315576000001s')","timestamp('0000-01-01T00:00:00Z')",
               "regex.extract('abc','(a)(b)')", "regex.replace('abc','(a)',r'\\2')", "{1:1,1u:2}",
               "[1,1].transformMapEntry(i,v,{v:i})", "google.protobuf.Duration{seconds:1,nanos:-1}"] {
@@ -140,4 +140,28 @@ test "JSON activation, partial paths, wire payloads and expansion limits" {
     }
     let grow = env.compile("'abc'.replace('', '1234567890')")?
     assert (try env.eval(grow,a,EvalOptions { max_cost: 24 })) is .Err(e) && e.kind == .CostLimitExceeded(24)
+}
+
+test "Any decodes nested JSON values and preserves empty message presence" {
+    let env = Env.standard()
+    env.add_message(.{ name: "Row", fields: [
+        .{ name: "data", ty: .Object("google.protobuf.Struct") },
+        .{ name: "items", ty: .Object("google.protobuf.ListValue") },
+        .{ name: "ordinary", ty: list_of(.Int) },
+    ] })
+    for source in [
+        "has(Row{data:{}}.data) && has(Row{items:[]}.items) && !has(Row{ordinary:[]}.ordinary)",
+        "google.protobuf.Any{type_url:'x/google.protobuf.Value',value:b'\\x32\\x00'} == []",
+        "google.protobuf.Any{type_url:'x/google.protobuf.ListValue',value:b'\\x0a\\x02\\x20\\x01'} == [true]",
+        "google.protobuf.Any{type_url:'x/google.protobuf.Struct',value:b'\\x0a\\x07\\x0a\\x01k\\x12\\x02\\x08\\x00'} == {'k':null}",
+    ] { eval_true(env,source) }
+}
+
+test "duplicate keys are checked after optional entries are resolved" {
+    let env = Env.standard()
+    eval_true(env,"{1:'first', ?1:optional.none()} == {1:'first'}")
+    for source in ["{true:1, true:2}", "{1:1, 1u:2}", "{1:1, ?1:optional.of(2)}"] {
+        let tree = env.compile(source)?
+        assert (try env.eval(tree,Activation.new())) is .Err(e) && e.kind == .DuplicateKey
+    }
 }

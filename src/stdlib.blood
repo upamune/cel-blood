@@ -102,7 +102,7 @@ priv fn convert(name: str, v: Value) -> Value {
     if name == "int" {
         return match v {
             .Uint(u) if u <= 9223372036854775807 => .Int(u.to_i64()),
-            .Double(d) if d >= -9223372036854775808.0 && d < 9223372036854775808.0 => .Int(d.to_i64()),
+            .Double(d) if d > -9223372036854775808.0 && d < 9223372036854775808.0 => .Int(d.to_i64()),
             .Double(_) | .Uint(_) => err(.IntegerOverflow),
             .Timestamp(t) => .Int(t.seconds()), .Duration(d) => .Int(d.seconds()),
             .String(s) => { let n: Option<i64> = try std.num.parse_i64(s); if n is .Some(i) { .Int(i) } else { invalid(name) } },

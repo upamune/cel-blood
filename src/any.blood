@@ -37,6 +37,11 @@ priv fn wire_scalar(ty: Type, bits: u64, kind: u64) -> Value {
 priv fn wire_message(env: Env, name: str, bytes: [u8], depth: u64) -> Value {
     if depth >= 64 { return err(.DepthLimit(64)) }
     let .Some(schema) = env.messages.get_view(name) else { return invalid("unknown Any message type") }
+    wire_fields(env,schema,bytes,depth)
+}
+
+priv fn wire_fields(env: Env, schema: MessageSchema, bytes: [u8], depth: u64) -> Value {
+    if depth >= 64 { return err(.DepthLimit(64)) }
     let fields: Map<str,Value> = Map.new()
     let pos: u64 = 0
     while pos < bytes.len() {
@@ -62,6 +67,23 @@ priv fn wire_message(env: Env, name: str, bytes: [u8], depth: u64) -> Value {
         } else { return invalid("unsupported wire type") }
         for f in schema.fields {
             if f.number != number { continue }
+            // Protobuf maps encode each entry as a length-delimited
+            // submessage. A missing key or value takes its wire default.
+            if f.ty is .Map(kt,vt) {
+                if kind != 2 { return invalid("expected map entry") }
+                let entry = MessageSchema { name: "@entry", fields: [
+                    .{ name: "key", number: 1, ty: kt.get(), narrow: f.narrow_key },
+                    .{ name: "value", number: 2, ty: vt.get(), narrow: f.narrow },
+                ] }
+                let item = wire_fields(env,entry,bytes[start..pos],depth+1)
+                let .Object(o) = item else { return move item }
+                let key = o.fields.lookup("key") ?? default_field(kt.view())
+                let .Some(k) = map_key(key,false) else { return invalid("invalid map key") }
+                let .Map(m) = fields.remove(f.name) ?? Value.Map(Map.new()) else { return invalid("map field") }
+                m.insert(move k,o.fields.lookup("value") ?? default_field(vt.view()))
+                fields.insert(f.name.clone(),.Map(move m))
+                break
+            }
             let ty = if f.ty is .List(inner) { inner.get() } else { f.ty.clone() }
             let v = if kind == 2 {
                 let data = bytes[start..pos]
@@ -72,6 +94,7 @@ priv fn wire_message(env: Env, name: str, bytes: [u8], depth: u64) -> Value {
                         for b in data { bs.push(b) }
                         Value.Bytes(move bs)
                     },
+                    .Dyn => wire_message(env,"google.protobuf.Value",data,depth+1),
                     .Object(inner) => wire_message(env,inner,data,depth+1),
                     .Timestamp | .Duration => wire_message(env,ty.type_name(),data,depth+1),
                     .Any => {

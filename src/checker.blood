@@ -179,19 +179,13 @@ priv fn Checker.list_literal(mut c: Checker, ctx: Context, elems: [ExprId], flag
 priv fn Checker.map_literal(mut c: Checker, ctx: Context, entries: [(ExprId, ExprId)], flags: Vec<u64>, depth: u64) -> Type fails { CheckError } {
     let key = fresh(mut c.inf)
     let val = fresh(mut c.inf)
-    let seen: Set<MapKey> = Set.new()
+    // Optional entries can disappear. Detect duplicate keys when inserting
+    // the evaluated entries, after optional values have been unwrapped.
     for i in 0..entries.len() {
         let (k, v) = entries[i]
         let kt = c.infer(ctx, k, depth)?
         if !(kt is .Bool | .Int | .Uint | .String | .Dyn | .Any | .TypeParam(_)) {
             fail error_at(ctx, k, .InvalidArgument("invalid map key type"))
-        }
-        if ctx.ast.get_view(k) is .Some(node) && node.kind is .Literal(lit) {
-            let known: Option<MapKey> = match lit {
-                .Int(x) => .Some(.Int(x)), .Uint(x) => .Some(.Uint(x)),
-                .Bool(x) => .Some(.Bool(x)), .String(x) => .Some(.String(x.clone())), _ => .None,
-            }
-            if known is .Some(x) && !seen.insert(x.clone()) { fail error_at(ctx, k, .DuplicateKey) }
         }
         let vt = c.element(ctx, v, flags.contains(i), depth)?
         key = if i == 0 { kt.clone() } else { c.aggregate(ctx, k, key, kt)? }

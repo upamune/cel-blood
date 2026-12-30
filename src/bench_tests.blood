@@ -20,3 +20,14 @@ pub fn bench_parse(mut b: std.perf.Bencher) -> u64 {
     }
     total
 }
+
+pub fn bench_check(mut b: std.perf.Bencher) -> u64 {
+    let env = Env.standard()
+    env.add_var("request", .Dyn)
+    let .Ok(parsed) = try parse("request.items.filter(x, x.enabled).map(x, x.price * 2).all(p, p < 100)") else { return 0 }
+    let total: u64 = 0
+    while b.step() {
+        if (try env.check(parsed.clone())) is .Ok(tree) { total = total.wrapping_add(tree.type_map.len()) }
+    }
+    total
+}

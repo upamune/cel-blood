@@ -1,0 +1,429 @@
+namespace cel
+
+@derive(Eq)
+pub enum CompileError { Parse(ParseError), Check(CheckError) }
+
+impl std.Show for CompileError {
+    fn show(e: CompileError, mut s: str) {
+        match e { .Parse(p) => s.push("$p"), .Check(c) => s.push("$c") }
+    }
+}
+
+/// Calls retain all viable IDs for runtime dispatch. For qualified globals
+/// the syntactic target is a namespace, not an argument.
+pub struct Reference {
+    name: str, value: Option<Value> = .None, overload_ids: Vec<str> = [],
+    is_member: bool = false,
+}
+
+pub struct CheckedExpr {
+    ast: Ast, root: ExprId, type_map: Map<ExprId, Type>, ref_map: Map<ExprId, Reference>,
+}
+
+pub fn Env.compile(env: Env, source: str) -> CheckedExpr fails { CompileError } {
+    let o = env.options
+    let tree = parse_with_options(source, .{
+        optional_syntax: o.optionals, optional_macros: o.optionals,
+        bindings: o.bindings, macros2: o.macros2, block: o.block,
+    }) catch { ParseError { span, kind } => fail .Parse(.{ span, kind: move kind }) }
+    env.check(move tree) catch { CheckError { span, kind } => fail .Check(.{ span, kind: move kind }) }
+}
+
+@derive(Copy)
+priv struct Context { env: view Env, ast: view Ast }
+
+priv struct Checker {
+    types: Map<ExprId, Type>, refs: Map<ExprId, Reference>,
+    locals: Vec<(str, Type)>, inf: Inference, remaining: u64 = 1_000_000,
+}
+
+pub fn Env.check(env: Env, move parsed: ParsedExpr) -> CheckedExpr fails { CheckError } {
+    let c = Checker { types: Map.new(), refs: Map.new(), locals: [], inf: .{ bindings: Map.new() } }
+    let ctx = Context { env, ast: parsed.ast }
+    let _ = c.infer(ctx, parsed.root, 0)?
+    let types: Map<ExprId, Type> = Map.new()
+    let remaining: u64 = 1_000_000
+    for id in c.types.keys_view() {
+        if c.types.get_view(id) is .Some(ty) {
+            check_type_size(ctx, id, ty, c.inf, 0, mut remaining)?
+            types.insert(id, substitute(ty, c.inf.bindings, true))
+        }
+    }
+    CheckedExpr { ast: move parsed.ast, root: parsed.root, type_map: move types, ref_map: move c.refs }
+}
+
+priv fn error_at(ctx: Context, id: ExprId, move kind: CheckErrorKind) -> CheckError {
+    let span = if ctx.ast.get_view(id) is .Some(node) { node.span } else { Span { start: 0, end: 0 } }
+    CheckError { span, kind: move kind }
+}
+
+priv fn mismatch(ctx: Context, id: ExprId, expected: Type, actual: Type) -> CheckError {
+    error_at(ctx, id, .TypeMismatch { expected: format_type(expected), actual: format_type(actual) })
+}
+
+priv fn literal_type(lit: Literal) -> Type {
+    match lit {
+        .Null => .Null, .Bool(_) => .Bool, .Int(_) => .Int, .Uint(_) => .Uint,
+        .Double(_) => .Double, .String(_) => .String, .Bytes(_) => .Bytes,
+    }
+}
+
+priv fn Checker.local(c: Checker, name: str) -> Option<Type> {
+    let i = c.locals.len()
+    while i > 0 {
+        i -= 1
+        if c.locals[i].0 == name { return .Some(deref_type(c.locals[i].1, c.inf)) }
+    }
+    .None
+}
+
+priv fn Checker.restore(mut c: Checker, size: u64) {
+    while c.locals.len() > size { if (try c.locals.pop()).is_err() { break } }
+}
+
+// Only a syntactically pure, non-shadowed selection path can denote a
+// namespace. A leading dot explicitly bypasses lexical bindings.
+priv fn Checker.path(c: Checker, ctx: Context, id: ExprId, depth: u64) -> Option<str> {
+    if depth >= 256 { return .None }
+    let .Some(node) = ctx.ast.get_view(id) else { return .None }
+    match node.kind {
+        .Ident(name) => if c.local(name).is_some() { .None } else { .Some(name.clone()) },
+        .Select { operand, field, test_only: false } => {
+            let .Some(base) = c.path(ctx, operand, depth + 1) else { return .None }
+            .Some("$base.$field")
+        },
+        _ => .None,
+    }
+}
+
+// Namespace fragments have no independent runtime value, but keep a total
+// type map over the original reachable arena.
+priv fn Checker.namespace_path(mut c: Checker, ctx: Context, id: ExprId) {
+    let cursor = id
+    while !c.types.contains(cursor) {
+        c.types.insert(cursor, .Dyn)
+        let .Some(node) = ctx.ast.get_view(cursor) else { break }
+        let .Select { operand, .. } = node.kind else { break }
+        cursor = operand
+    }
+}
+
+priv fn Checker.lookup_name(mut c: Checker, ctx: Context, id: ExprId, move name: str) -> Option<Type> {
+    if c.local(name) is .Some(t) {
+        c.refs.insert(id, .{ name: name.clone() })
+        return .Some(move t)
+    }
+    for n in resolve_candidates(ctx.env.options.container, name) {
+        if ctx.env.variables.get_view(n) is .Some(ty) {
+            c.refs.insert(id, .{ name: n.clone(), value: ctx.env.constants.lookup(n) })
+            return .Some(ty.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn Checker.select_field(mut c: Checker, ctx: Context, id: ExprId, operand: ExprId, field: str,
+                             test_only: bool, optional: bool, depth: u64) -> Type fails { CheckError } {
+    if !test_only && !optional && c.path(ctx, id, 0) is .Some(path) && c.lookup_name(ctx, id, path.clone()) is .Some(t) {
+        c.namespace_path(ctx, operand)
+        return move t
+    }
+    let ty = c.infer(ctx, operand, depth)?
+    let base = if ty is .Optional(e) { deref_type(e.view(), c.inf) } else { ty.clone() }
+    let result = match base {
+        .Object(name) => {
+            if ctx.env.messages.get_view(name) is .Some(schema) && schema.field(field) is .Some(f) {
+                f.field_type()
+            } else { fail error_at(ctx, id, .NoSuchField(field.clone())) }
+        },
+        .Map(_, v) => v.get(),
+        .Dyn | .Any | .TypeParam(_) => Type.Dyn,
+        _ => fail error_at(ctx, id, .NoSuchField(field.clone())),
+    }
+    if test_only { return .Bool }
+    if optional || ty is .Optional(_) { return optional_of(move result) }
+    result
+}
+
+priv fn Checker.require(mut c: Checker, ctx: Context, id: ExprId, expected: Type, actual: Type) fails { CheckError } {
+    let local: Map<str, Type> = Map.new()
+    if !match_param(mut c.inf, mut local, expected, actual) { fail mismatch(ctx, id, expected, actual) }
+}
+
+priv fn Checker.element(mut c: Checker, ctx: Context, id: ExprId, optional: bool, depth: u64) -> Type fails { CheckError } {
+    let t = c.infer(ctx, id, depth)?
+    if !optional { return move t }
+    if !ctx.env.options.optionals { fail error_at(ctx, id, .InvalidArgument("optional syntax disabled")) }
+    if t is .Optional(e) { return e.get() }
+    if dynamic(t) || t is .TypeParam(_) { return .Dyn }
+    fail mismatch(ctx, id, optional_of(.Dyn), t)
+}
+
+priv fn Checker.aggregate(mut c: Checker, ctx: Context, id: ExprId, prev: Type, t: Type) -> Type fails { CheckError } {
+    let mark = (c.inf.bindings.len(), c.inf.next)
+    if join_types(mut c.inf, prev, t) is .Some(v) { return move v }
+    rewind(mut c.inf, mark)
+    if ctx.env.options.homogeneous_aggregate_literals { fail mismatch(ctx, id, prev, t) }
+    .Dyn
+}
+
+priv fn Checker.list_literal(mut c: Checker, ctx: Context, elems: [ExprId], flags: Vec<u64>, depth: u64) -> Type fails { CheckError } {
+    let elem = fresh(mut c.inf)
+    for i in 0..elems.len() {
+        let ty = c.element(ctx, elems[i], flags.contains(i), depth)?
+        elem = if i == 0 { ty.clone() } else { c.aggregate(ctx, elems[i], elem, ty)? }
+    }
+    list_of(move elem)
+}
+
+priv fn Checker.map_literal(mut c: Checker, ctx: Context, entries: [(ExprId, ExprId)], flags: Vec<u64>, depth: u64) -> Type fails { CheckError } {
+    let key = fresh(mut c.inf)
+    let val = fresh(mut c.inf)
+    let seen: Set<MapKey> = Set.new()
+    for i in 0..entries.len() {
+        let (k, v) = entries[i]
+        let kt = c.infer(ctx, k, depth)?
+        if !(kt is .Bool | .Int | .Uint | .String | .Dyn | .Any | .TypeParam(_)) {
+            fail error_at(ctx, k, .InvalidArgument("invalid map key type"))
+        }
+        if ctx.ast.get_view(k) is .Some(node) && node.kind is .Literal(lit) {
+            let known: Option<MapKey> = match lit {
+                .Int(x) => .Some(.Int(x)), .Uint(x) => .Some(.Uint(x)),
+                .Bool(x) => .Some(.Bool(x)), .String(x) => .Some(.String(x.clone())), _ => .None,
+            }
+            if known is .Some(x) && !seen.insert(x.clone()) { fail error_at(ctx, k, .DuplicateKey) }
+        }
+        let vt = c.element(ctx, v, flags.contains(i), depth)?
+        key = if i == 0 { kt.clone() } else { c.aggregate(ctx, k, key, kt)? }
+        val = if i == 0 { vt.clone() } else { c.aggregate(ctx, v, val, vt)? }
+    }
+    map_of(move key, move val)
+}
+
+priv fn Checker.struct_literal(mut c: Checker, ctx: Context, id: ExprId, move name: str, fields: [(str, ExprId)],
+                               flags: Vec<u64>, depth: u64) -> Type fails { CheckError } {
+    for n in resolve_candidates(ctx.env.options.container, name) {
+        let .Some(schema) = ctx.env.messages.get_view(n) else { continue }
+        let seen: Set<str> = Set.new()
+        let groups: Set<str> = Set.new()
+        for i in 0..fields.len() {
+            let field = fields[i].0
+            let expr = fields[i].1
+            let .Some(f) = schema.field(field) else { fail error_at(ctx, expr, .NoSuchField(field.clone())) }
+            if !seen.insert(field.clone()) || (!f.oneof.is_empty() && !groups.insert(f.oneof.clone())) {
+                fail error_at(ctx, expr, .DuplicateField(field.clone()))
+            }
+            let ty = c.element(ctx, expr, flags.contains(i), depth)?
+            c.require(ctx, expr, f.field_type(), ty)?
+        }
+        c.refs.insert(id, .{ name: n.clone() })
+        return message_type(n)
+    }
+    fail error_at(ctx, id, .UnknownType(name.clone()))
+}
+
+priv fn Checker.comprehension(mut c: Checker, ctx: Context, move iter: str, move second: str, range: ExprId, move accu: str,
+                              init: ExprId, condition: ExprId, step: ExprId, result: ExprId, depth: u64) -> Type fails { CheckError } {
+    let source = c.infer(ctx, range, depth)?
+    let initial = c.infer(ctx, init, depth)?
+    let (a, b) = match source {
+        .List(e) => if second.is_empty() { (e.get(), Type.Dyn) } else { (Type.Int, e.get()) },
+        .Map(k, v) => (k.get(), v.get()),
+        .Dyn | .Any | .TypeParam(_) => (Type.Dyn, Type.Dyn),
+        _ => fail error_at(ctx, range, .InvalidArgument("expected list or map")),
+    }
+    let mark = c.locals.len()
+    c.locals.push((move accu, initial.clone()))
+    c.locals.push((move iter, move a))
+    if !second.is_empty() { c.locals.push((move second, move b)) }
+    let guard = c.infer(ctx, condition, depth)?
+    c.require(ctx, condition, .Bool, guard)?
+    let update = c.infer(ctx, step, depth)?
+    if join_types(mut c.inf, initial, update).is_none() { fail mismatch(ctx, step, initial, update) }
+    c.restore(mark + 1)
+    let out = c.infer(ctx, result, depth)?
+    c.restore(mark)
+    out
+}
+
+priv fn Checker.block_expr(mut c: Checker, ctx: Context, slots: ExprId, body: ExprId, depth: u64) -> Type fails { CheckError } {
+    let mark = c.locals.len()
+    if ctx.ast.get_view(slots) is .Some(node) && node.kind is .List { elements, optional_indices } && optional_indices.is_empty() {
+        for i in 0..elements.len() {
+            let t = c.infer(ctx, elements[i], depth)?
+            c.locals.push(("@index$i", move t))
+        }
+        c.types.insert(slots, list_of(.Dyn))
+        let result = c.infer(ctx, body, depth)?
+        c.restore(mark)
+        return move result
+    }
+    fail error_at(ctx, slots, .InvalidArgument("expected block slots"))
+}
+
+priv fn Checker.sort_by(mut c: Checker, ctx: Context, target: ExprId, variable: ExprId, key: ExprId, depth: u64) -> Type fails { CheckError } {
+    let ty = c.infer(ctx, target, depth)?
+    let elem = match ty {
+        .List(e) => e.get(), .Dyn | .Any | .TypeParam(_) => Type.Dyn,
+        _ => fail mismatch(ctx, target, list_of(.Dyn), ty),
+    }
+    if ctx.ast.get_view(variable) is .Some(node) && node.kind is .Ident(name) && !name.starts_with(".") {
+        let mark = c.locals.len()
+        c.locals.push((name.clone(), elem.clone()))
+        let _ = c.infer(ctx, variable, depth)?
+        let kt = c.infer(ctx, key, depth)?
+        c.restore(mark)
+        if kt is .Map(_, _) | .List(_) | .Object(_) | .Optional(_) | .Null {
+            fail error_at(ctx, key, .InvalidArgument("expected sortable key"))
+        }
+        return list_of(move elem)
+    }
+    fail error_at(ctx, variable, .InvalidArgument("expected sort variable"))
+}
+
+priv fn Checker.extension_field(mut c: Checker, ctx: Context, name: str, obj: ExprId, ext: ExprId, depth: u64) -> Type fails { CheckError } {
+    let ty = c.infer(ctx, obj, depth)?
+    let .Some(path) = c.path(ctx, ext, 0) else { fail error_at(ctx, ext, .InvalidArgument("expected extension name")) }
+    if ty is .Object(n) && ctx.env.messages.get_view(n) is .Some(schema) && schema.proto2 {
+        for candidate in resolve_candidates(ctx.env.options.container, path) {
+            if schema.field(candidate) is .Some(f) && f.extension {
+                c.namespace_path(ctx, ext)
+                c.types.insert(ext, f.field_type())
+                c.refs.insert(ext, .{ name: candidate.clone() })
+                return if name == "proto.hasExt" { .Bool } else { f.field_type() }
+            }
+        }
+    }
+    fail error_at(ctx, ext, .NoSuchField(move path))
+}
+
+priv fn resolve_function(env: Env, path: str, member: bool) -> Option<str> {
+    for name in resolve_candidates(env.options.container, path) {
+        if env.functions.get_view(name) is .Some(group) {
+            for decl in group.overloads { if decl.is_member == member { return .Some(name.clone()) } }
+        }
+    }
+    .None
+}
+
+priv fn Checker.overload(mut c: Checker, ctx: Context, id: ExprId, name: str, member: bool, args: [Type]) -> Type fails { CheckError } {
+    let .Some(group) = ctx.env.functions.get_view(name) else { fail error_at(ctx, id, .UnknownOverload(name.clone())) }
+    let ids: Vec<str> = []
+    let ty = Type.Dyn
+    let selected: u64 = 0
+    let mark = (c.inf.bindings.len(), c.inf.next)
+    for i in 0..group.overloads.len() {
+        let decl = group.overloads[i]
+        if decl.is_member != member || decl.params.len() != args.len() { continue }
+        let candidate = apply_signature(mut c.inf, decl, args)
+        rewind(mut c.inf, mark)
+        let .Some(output) = candidate else { continue }
+        if ids.is_empty() {
+            ty = output.clone()
+            selected = i
+        } else if ty != output { ty = .Dyn }
+        ids.push(decl.id.clone())
+    }
+    if ids.is_empty() { fail error_at(ctx, id, .UnknownOverload(name.clone())) }
+    if ids.len() == 1 {
+        let _ = apply_signature(mut c.inf, group.overloads[selected], args)
+    }
+    c.refs.insert(id, .{ name: name.clone(), overload_ids: move ids, is_member: member })
+    ty
+}
+
+priv fn Checker.call(mut c: Checker, ctx: Context, id: ExprId, target: Option<ExprId>, function: str,
+                     args: [ExprId], depth: u64) -> Type fails { CheckError } {
+    let member = target.is_some()
+    let name = function.clone()
+    if target is .Some(receiver) && c.path(ctx, receiver, 0) is .Some(prefix) &&
+       resolve_function(ctx.env, "$prefix.$function", false) is .Some(global) {
+        c.namespace_path(ctx, receiver)
+        name = global.clone()
+        member = false
+    } else {
+        let .Some(n) = resolve_function(ctx.env, function, member) else {
+            fail error_at(ctx, id, .UnknownOverload(function.clone()))
+        }
+        name = n.clone()
+    }
+    if args.len() == 2 {
+        if name == "cel.block" && ctx.env.options.block {
+            c.refs.insert(id, .{ name: name.clone(), overload_ids: ["cel_block"] })
+            return c.block_expr(ctx, args[0], args[1], depth)?
+        }
+        if name == "_?._" && ctx.ast.get_view(args[1]) is .Some(node) && node.kind is .Literal(.String(field)) {
+            let _ = c.infer(ctx, args[1], depth)?
+            c.refs.insert(id, .{ name: name.clone(), overload_ids: ["select_optional_field"] })
+            return c.select_field(ctx, id, args[0], field, false, true, depth)?
+        }
+        if name == "sortBy" && ctx.env.options.lists && member && target is .Some(receiver) {
+            c.refs.insert(id, .{ name: name.clone(), overload_ids: ["list_sort_by"], is_member: true })
+            return c.sort_by(ctx, receiver, args[0], args[1], depth)?
+        }
+        if name is "proto.getExt" | "proto.hasExt" {
+            c.refs.insert(id, .{ name: name.clone(), overload_ids: [name.clone()] })
+            return c.extension_field(ctx, name, args[0], args[1], depth)?
+        }
+    }
+    let values: Vec<Type> = []
+    if member && target is .Some(receiver) { values.push(c.infer(ctx, receiver, depth)?) }
+    for arg in args { values.push(c.infer(ctx, arg, depth)?) }
+    // The variadic extrema macro is equivalent to its one-list form.
+    if values.len() > 2 && name is "math.greatest" | "math.least" && ctx.env.options.math {
+        let elem = values[0].clone()
+        for v in values {
+            if !(v is .Int | .Uint | .Double | .Dyn | .Any | .TypeParam(_)) { fail error_at(ctx, id, .UnknownOverload(name.clone())) }
+            if elem != v { elem = .Dyn }
+        }
+        return c.overload(ctx, id, name, member, [list_of(move elem)])?
+    }
+    c.overload(ctx, id, name, member, values)?
+}
+
+priv fn Checker.infer(mut c: Checker, ctx: Context, id: ExprId, depth: u64) -> Type fails { CheckError } {
+    if depth >= 256 { fail error_at(ctx, id, .DepthLimit(256)) }
+    if c.types.get_view(id) is .Some(t) { return deref_type(t, c.inf) }
+    let .Some(node) = ctx.ast.get_view(id) else { fail error_at(ctx, id, .InvalidArgument("invalid expression id")) }
+    let next = depth + 1
+    let ty = match node.kind {
+        .Literal(lit) => literal_type(lit),
+        .Ident(name) => {
+            let .Some(v) = c.lookup_name(ctx, id, name.clone()) else { fail error_at(ctx, id, .UnknownIdent(name.clone())) }
+            v
+        },
+        .Select { operand, field, test_only } => c.select_field(ctx, id, operand, field, test_only, false, next)?,
+        .Call { target, function, args } => c.call(ctx, id, target, function, args, next)?,
+        .List { elements, optional_indices } => c.list_literal(ctx, elements, optional_indices, next)?,
+        .Map { entries, optional_indices } => c.map_literal(ctx, entries, optional_indices, next)?,
+        .Struct { type_name, fields, optional_indices } => c.struct_literal(ctx, id, type_name.clone(), fields, optional_indices, next)?,
+        .Comprehension { iter_var, iter_var2, iter_range, accu_var, accu_init, loop_condition, loop_step, result } =>
+            c.comprehension(ctx, iter_var.clone(), iter_var2.clone(), iter_range, accu_var.clone(), accu_init, loop_condition, loop_step, result, next)?,
+    }
+    check_type_size(ctx, id, ty, c.inf, 0, mut c.remaining)?
+    c.types.insert(id, ty.clone())
+    ty
+}
+
+// A flat block can construct deeply nested types via earlier slots even
+// though the parser limits syntax depth. Bound the expanded type map too.
+priv fn check_type_size(ctx: Context, id: ExprId, ty: Type, inf: Inference, depth: u64,
+                        mut remaining: u64) fails { CheckError } {
+    if depth >= 256 { fail error_at(ctx, id, .DepthLimit(256)) }
+    if remaining == 0 { fail error_at(ctx, id, .InvalidArgument("type map size limit")) }
+    remaining -= 1
+    match ty {
+        .TypeParam(n) => {
+            if inf.bindings.get_view(n) is .Some(v) { check_type_size(ctx, id, v, inf, depth + 1, mut remaining)? }
+        },
+        .Type(e) | .List(e) | .Optional(e) | .Wrapper(e) => check_type_size(ctx, id, e.view(), inf, depth + 1, mut remaining)?,
+        .Map(k, v) => {
+            check_type_size(ctx, id, k.view(), inf, depth + 1, mut remaining)?
+            check_type_size(ctx, id, v.view(), inf, depth + 1, mut remaining)?
+        },
+        .Abstract { params, .. } => {
+            for p in params { check_type_size(ctx, id, p, inf, depth + 1, mut remaining)? }
+        },
+        _ => {},
+    }
+}

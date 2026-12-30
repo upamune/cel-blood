@@ -1,0 +1,123 @@
+namespace cel
+
+priv fn expect_type(env: Env, source: str, expected: Type) needs { std.r#test.Asserts } {
+    let checked = try env.compile(source)
+    if checked is .Err(e) { std.r#test.fail_msg("$source — $e") }
+    if checked is .Ok(tree) {
+        let actual = tree.type_map.lookup(tree.root) ?? Type.Dyn
+        if actual != expected { std.r#test.fail_msg("$source — expected ${format_type(expected)}, got ${format_type(actual)}") }
+        assert tree.type_map.contains(tree.root)
+    }
+}
+
+test "overloads, gradual ambiguity and custom generics" {
+    let env = Env.standard()
+    env.add_var("x", .Dyn)
+    let t = Type.TypeParam("T")
+    env.add_function(.{ name: "example.pick", overloads: [.{
+        id: "pick_elem", type_params: ["T"], params: [list_of(t.clone()), t.clone()], result: t.clone(),
+    }] })
+    expect_type(env, "example.pick([], 1)", .Int)
+    expect_type(env, "example.pick([1], x)", .Dyn)
+    assert (try env.compile("example.pick([1], true)")).is_err()
+    expect_type(env, "x + 1", .Int)
+    expect_type(env, "x + x", .Dyn)
+    expect_type(env, "x.size()", .Int)
+    let checked = env.compile("x + x")?
+    assert checked.ref_map.get_view(checked.root) is .Some(r) && r.overload_ids.len() > 1
+    let concrete = env.compile("1 + 2")?
+    assert concrete.ref_map.get_view(concrete.root) is .Some(r) && r.overload_ids == ["add_int"]
+    assert (try env.compile("1 < 2u")).is_err()
+    expect_type(Env.with_options(.{ cross_type_numeric_comparisons: true }), "1 < 2u", .Bool)
+}
+
+test "schema field validation, oneofs, presence, defaults and extensions" {
+    let env = Env.with_options(.{ container: "org.test" })
+    env.add_message(.{ name: "org.Thing", proto2: true, fields: [
+        .{ name: "id", ty: .Int, default_value: .Some(.Int(4)) },
+        .{ name: "email", ty: .String, oneof: "contact" }, .{ name: "phone", ty: .String, oneof: "contact" },
+        .{ name: "count", ty: .Int, wrapper: true }, .{ name: "org.extra", ty: .String, extension: true },
+    ] })
+    env.add_message(.{ name: "org.User", fields: [.{ name: "data", ty: .Object("org.Thing") }] })
+    expect_type(env, "Thing{count: null}.count + 1", .Int)
+    expect_type(env, "User{data: Thing{?id: optional.of(1)}}.data.id", .Int)
+    expect_type(env, "has(Thing{}.count)", .Bool)
+    expect_type(env, "Thing{}.?id", optional_of(.Int))
+    expect_type(env, "proto.getExt(Thing{}, org.extra)", .String)
+    expect_type(env, "proto.hasExt(Thing{}, org.extra)", .Bool)
+    expect_type(env, "google.protobuf.Timestamp{seconds: 10}", .Timestamp)
+    expect_type(env, "google.protobuf.Int64Value{value: 1}", wrapper_of(.Int))
+    for source in ["Thing{id: 'x'}", "has(Thing{}.bogus)", "Thing{unknown: 1}", "Thing{?id: 1}",
+                   "Thing{email:'a', phone:'b'}", "Thing{id:1, id:2}", "proto.getExt(User{}, org.extra)"] {
+        assert (try env.compile(source)).is_err()
+    }
+}
+
+test "aggregate inference, comprehensions, blocks and lexical scope" {
+    let env = Env.standard()
+    expect_type(env, "[?optional.of(1), ?optional.none()]", list_of(.Int))
+    expect_type(env, "{?'x': optional.of(1)}", map_of(.String, .Int))
+    expect_type(env, "[1, 's']", list_of(.Dyn))
+    expect_type(env, "cel.block([1, [cel.index(0)]], cel.index(1)[0])", .Int)
+    expect_type(env, "cel.bind(x, 1, cel.bind(x, 's', x))", .String)
+    expect_type(env, "[1].map(x, x + 1)", list_of(.Int))
+    expect_type(env, "[1].transformList(i, v, i + v)", list_of(.Int))
+    expect_type(env, "{'x':1}.transformMap(k, v, v + 1)", map_of(.String, .Int))
+    expect_type(env, "[1].transformMapEntry(i, v, {string(i):v})", map_of(.String, .Int))
+    expect_type(env, "optional.of({'x': [1]}).x[0]", optional_of(.Int))
+    let strict = Env.with_options(.{ homogeneous_aggregate_literals: true })
+    for source in ["[1, 's']", "{1:1, 2:true}", "{'a':1, 2:2}", "{1.5: true}", "[?1]",
+                   "{1:1, 1u:2}", "cel.block([cel.index(0)], 1)", "1.all(x, true)", "[1].all(x, 2)"] {
+        assert (try strict.compile(source)).is_err()
+    }
+    assert (try env.compile("1 + unknown")) is .Err(.Check(e)) && e.span == Span { start: 4, end: 11 }
+    assert (try env.compile("1 + false")) is .Err(.Check(e)) && e.kind is .UnknownOverload("_+_")
+}
+
+priv fn checker_total(mut t: std.Tape) -> bool {
+    let data: Vec<u8> = []
+    let alphabet = "ab01+-*/!<>=?:,.'()[]{} "
+    let ascii = t.pick(2) == 0
+    let size = t.pick(257)
+    for _ in 0..size {
+        if ascii { data.push(alphabet.byte(t.pick(alphabet.len()))) }
+        else { data.push(t.draw<u8>()) }
+    }
+    let .Ok(parsed) = try parse_bytes(data, .{}) else { return true }
+    let env = Env.standard()
+    match try env.check(move parsed) {
+        .Ok(tree) => tree.type_map.contains(tree.root),
+        .Err(e) => e.span.start <= e.span.end && e.span.end <= data.len(),
+    }
+}
+
+test "checker totality on arbitrary source bytes" (seed: u64, mut t: std.Tape) {
+    assert checker_total(mut t)
+}
+
+test "checker totality property" {
+    verify.property(trials: 200) { mut t => checker_total(mut t) }
+}
+
+test "empty aggregate constraints are scoped to the matching overload" {
+    let env = Env.standard()
+    env.add_function(.{ name: "choose", overloads: [
+        .{ id: "wrong", params: [list_of(.String), .String], result: .String },
+        .{ id: "right", params: [list_of(.Int), .Int], result: .Int },
+    ] })
+    let checked = env.compile("choose([], 1)")?
+    assert checked.type_map.lookup(ExprId { index: 0 }) == .Some(list_of(.Int))
+    assert checked.ref_map.get_view(checked.root) is .Some(r) && r.overload_ids == ["right"]
+    let input = "[[]"
+    for _ in 0..300 { input.push(", []") }
+    input.push(", [1]]")
+    expect_type(env, input, list_of(list_of(.Int)))
+}
+
+test "block references cannot create unbounded type depth" {
+    let env = Env.standard()
+    let input = "cel.block([1"
+    for i in 0..260 { input.push(", [cel.index($i)]") }
+    input.push("], true)")
+    assert (try env.compile(input)) is .Err(.Check(e)) && e.kind is .DepthLimit(_)
+}

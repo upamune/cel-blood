@@ -1,0 +1,51 @@
+namespace cel
+
+test "environment resolution and extension configuration" {
+    assert resolve_candidates("a.b.c", "x.y") == ["a.b.c.x.y", "a.b.x.y", "a.x.y", "x.y"]
+    assert resolve_candidates("a.b", ".x") == ["x"]
+    let env = Env.with_options(.{ strings: false, macros2: false, optionals: false, math: false,
+                                  bindings: false, block: false, lists: false, network: false })
+    assert !env.functions.contains("split")
+    assert !env.functions.contains("math.abs")
+    assert !env.functions.contains("cel.@mapInsert")
+    assert !env.functions.contains("ip")
+    assert (try env.compile("cel.bind(v, 1, v)")).is_err()
+    assert (try env.compile("cel.block([1], cel.index(0))")).is_err()
+    assert (try env.compile("[1].exists(i, x, true)")).is_err()
+    assert (try env.compile("[1][?0]")) is .Err(.Parse(_))
+    assert (try env.compile("optional.none()")) is .Err(.Check(_))
+    assert (try env.compile("[1].size()")).is_ok()
+}
+
+test "registered well known schemas, type names and nullable primitives" {
+    let env = Env.standard()
+    assert env.messages.len() == 15
+    assert env.enums.contains("google.protobuf.NullValue")
+    assert message_type("google.protobuf.Struct") == map_of(.String, .Dyn)
+    assert message_type("google.protobuf.ListValue") == list_of(.Dyn)
+    assert optional_of(.Int).type_name() == "optional_type"
+    assert format_type(map_of(.String, list_of(optional_of(.Int)))) == "map(string, list(optional_type(int)))"
+    for name in ["Bool", "Int32", "Int64", "UInt32", "UInt64", "Float", "Double", "String", "Bytes"] {
+        let full = "google.protobuf.${name}Value"
+        assert env.messages.contains(full)
+        let ty = message_type(full)
+        assert ty is .Wrapper(p) && is_assignable(p.view(), ty) && is_assignable(ty, p.view())
+        assert is_assignable(ty, .Null)
+    }
+    assert !is_assignable(.Int, .Null)
+    assert !is_assignable(.String, wrapper_of(.Int))
+}
+
+test "legacy and strong enum references keep the declared number and type" {
+    let env = Env.with_options(.{ container: "demo" })
+    env.add_enum(.{ name: "demo.TestAllTypes.NestedEnum", values: [("BAR", 42)] })
+    env.add_enum(.{ name: "demo.Color", strong: true, values: [("RED", 1)] })
+    let legacy = env.compile("TestAllTypes.NestedEnum.BAR")?
+    assert legacy.type_map.lookup(legacy.root) == .Some(.Int)
+    assert legacy.ref_map.get_view(legacy.root) is .Some(r) && r.value is .Some(.Int(42))
+    let strong = env.compile("Color.RED")?
+    assert strong.type_map.lookup(strong.root) == .Some(.Enum("demo.Color"))
+    assert strong.ref_map.get_view(strong.root) is .Some(r) && r.value is .Some(.Enum { name: "demo.Color", number: 1 })
+    assert (try env.compile("Color.RED + 1")).is_err()
+    assert (try env.compile("TestAllTypes.NestedEnum.BAR + 1")).is_ok()
+}

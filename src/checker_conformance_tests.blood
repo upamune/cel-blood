@@ -1,0 +1,193 @@
+namespace cel
+
+// Handwritten descriptors mirror the subset used by the pinned suites.
+// They live only in tests. Library users register their own descriptors.
+priv fn deduction_env() -> Env {
+    let env = Env.with_options(.{ container: "cel.expr.conformance.proto3" })
+    let msg = "cel.expr.conformance.proto3.TestAllTypes"
+    let child = "$msg.NestedMessage"
+    env.add_message(.{ name: child.clone(), fields: [.{ name: "bb", ty: .Int }] })
+    env.add_message(.{ name: msg.clone(), fields: [
+        .{ name: "single_int64", ty: .Int }, .{ name: "single_int32", ty: .Int },
+        .{ name: "single_uint64", ty: .Uint }, .{ name: "single_bool", ty: .Bool }, .{ name: "single_value", ty: .Dyn },
+        .{ name: "single_int32_wrapper", ty: wrapper_of(.Int) }, .{ name: "single_bool_wrapper", ty: wrapper_of(.Bool) },
+        .{ name: "single_uint32_wrapper", ty: wrapper_of(.Uint) }, .{ name: "single_uint64_wrapper", ty: wrapper_of(.Uint) },
+        .{ name: "single_float_wrapper", ty: wrapper_of(.Double) }, .{ name: "single_bytes_wrapper", ty: wrapper_of(.Bytes) },
+        .{ name: "map_int32_int64", ty: map_of(.Int, .Int) }, .{ name: "oneof_type", ty: .Object("$msg.Node") },
+        .{ name: "repeated_int64", ty: list_of(.Int) }, .{ name: "map_bool_int64", ty: map_of(.Bool, .Int) },
+        .{ name: "standalone_enum", ty: .Int }, .{ name: "repeated_nested_enum", ty: list_of(.Int) },
+        .{ name: "map_int32_enum", ty: map_of(.Int, .Int) },
+        .{ name: "repeated_nested_message", ty: list_of(.Object(child.clone())) },
+        .{ name: "single_int64_wrapper", ty: wrapper_of(.Int) }, .{ name: "single_string_wrapper", ty: wrapper_of(.String) },
+        .{ name: "single_double_wrapper", ty: wrapper_of(.Double) }, .{ name: "single_duration", ty: .Duration },
+        .{ name: "single_timestamp", ty: .Timestamp }, .{ name: "single_any", ty: .Any },
+        .{ name: "map_string_string", ty: map_of(.String, .String) }, .{ name: "repeated_string", ty: list_of(.String) },
+    ] })
+    env.add_var("msg", .Object(msg.clone()))
+    let t = Type.TypeParam("T")
+    let args: Vec<Type> = [t.clone(), Type.TypeParam("U"), Type.TypeParam("V")]
+    let tuple = Type.Abstract { name: "tuple", params: [t.clone(), t.clone(), t.clone()] }
+    env.add_function(.{ name: "fn", overloads: [.{ id: "fn_string_int", params: [.String, .Int], result: .String }] })
+    env.add_function(.{ name: "tuple", overloads: [.{ id: "tuple_T_U_V", params: args.clone(),
+        result: .Abstract { name: "tuple", params: move args } }] })
+    env.add_function(.{ name: "sort", overloads: [.{ id: "sort_tuple_T_T_T", params: [tuple.clone()], result: move tuple }] })
+    env.add_function(.{ name: "cast", overloads: [.{ id: "cast_val_to_type",
+        params: [.Dyn, type_of(t.clone())], result: t.clone() }] })
+    env.add_function(.{ name: "first_elem_type", overloads: [.{ id: "first_elem_type_list",
+        params: [.Dyn, type_of(list_of(t.clone()))], result: t.clone() }] })
+    env.add_function(.{ name: "unwrap_type", overloads: [.{ id: "unwrap_type_t",
+        params: [type_of(type_of(t.clone()))], result: type_of(move t) }] })
+    env
+}
+
+// Read a deduced_type subtree, including inline fields. The type constructors
+// below have fixed arities in this corpus, so a prefix traversal suffices.
+priv fn expected_type(words: [str], mut pos: u64) -> Type needs { std.r#test.Asserts } {
+    while pos < words.len() {
+        let word = words[pos]
+        pos += 1
+        match word {
+            "" | "deduced_type" | "primitive:" | "message_type:" | "well_known:" | "name:" |
+            "abstract_type" | "elem_type" | "key_type" | "value_type" | "parameter_types" | "null:" => continue,
+            "BOOL" => return .Bool, "INT64" => return .Int, "UINT64" => return .Uint, "DOUBLE" => return .Double,
+            "STRING" => return .String, "BYTES" => return .Bytes, "NULL_VALUE" => return .Null,
+            "TIMESTAMP" => return .Timestamp, "DURATION" => return .Duration, "ANY" => return .Any, "dyn" => return .Dyn,
+            "cel.expr.conformance.proto3.TestAllTypes" => return .Object(word.clone()),
+            "list_type" => return list_of(expected_type(words, mut pos)),
+            "wrapper:" => return wrapper_of(expected_type(words, mut pos)),
+            "optional_type" => return optional_of(expected_type(words, mut pos)),
+            "type" => return type_of(expected_type(words, mut pos)),
+            "map_type" => {
+                let k = expected_type(words, mut pos)
+                return map_of(move k, expected_type(words, mut pos))
+            },
+            "tuple" => {
+                let args: Vec<Type> = []
+                for _ in 0..3 { args.push(expected_type(words, mut pos)) }
+                return .Abstract { name: "tuple", params: move args }
+            },
+            _ => { std.r#test.fail_msg("unrecognized type token $word"); return .Dyn },
+        }
+    }
+    std.r#test.fail_msg("truncated deduced_type")
+    .Dyn
+}
+
+test "official type deduction expressions and declared result types" {
+    provide { std.sys.Host } {
+        let env = deduction_env()
+        let src = std.sys.Fs.read_text("testdata/conformance/type_deduction.textproto")?
+        let offset: u64 = 0
+        let count: u64 = 0
+        let input = ""
+        let expected = ""
+        let depth: u64 = 0
+        for line in src.lines() {
+            if line.starts_with("    expr:") { input = std.text.from_utf8(suite_bytes(src, offset + 9)?)? }
+            if depth > 0 || line.starts_with("      deduced_type") {
+                expected.push(" $line")
+                for i in 0..line.len() {
+                    if line.byte(i) == '{' { depth += 1 }
+                    if line.byte(i) == '}' { depth -= 1 }
+                }
+                if depth == 0 {
+                    let words = expected.replace("{", " ").replace("}", " ").replace("\"", "").split(" ")
+                    let pos: u64 = 0
+                    let want = expected_type(words, mut pos)
+                    expect_type(env, input, want)
+                    expected = ""
+                    count += 1
+                }
+            }
+            offset += line.len() + 1
+        }
+        assert count == 106
+    }
+}
+
+test "official namespace declarations, shadowing and absolute references" {
+    provide { std.sys.Host } {
+        let src = std.sys.Fs.read_text("testdata/conformance/namespace.textproto")?
+        let env = Env.standard()
+        let count: u64 = 0
+        let offset: u64 = 0
+        let input = ""
+        let name = ""
+        for line in src.lines() {
+            if line.starts_with("  test {") { env = Env.standard() }
+            if line.starts_with("    expr:") { input = std.text.from_utf8(suite_bytes(src, offset + 9)?)? }
+            if line.starts_with("    container:") { env.options.container = std.text.from_utf8(suite_bytes(src, offset + 14)?)? }
+            if line.starts_with("      name:") { name = std.text.from_utf8(suite_bytes(src, offset + 11)?)? }
+            if line.starts_with("      ident:") {
+                let ty = if line.contains("STRING") { Type.String } else if line.contains("BOOL") { Type.Bool } else { Type.Int }
+                env.add_var(name, ty)
+            }
+            if line == "  }" {
+                let tree = env.compile(input)?
+                let expected = if input == ".y" { Type.String } else { Type.Bool }
+                assert tree.type_map.lookup(tree.root) == .Some(expected)
+                if input == "y" {
+                    assert tree.ref_map.get_view(tree.root) is .Some(r) && r.name == "${env.options.container}.y"
+                }
+                if input == ".y" { assert tree.ref_map.get_view(tree.root) is .Some(r) && r.name == "y" }
+                if input.contains("exists(y, y.z") {
+                    for id in tree.ref_map.keys_view() {
+                        assert tree.ref_map.get_view(id) is .Some(r) && !r.name.ends_with(".z")
+                    }
+                }
+                count += 1
+            }
+            offset += line.len() + 1
+        }
+        assert count == 14
+    }
+}
+
+// Check positive cases against the same fixture types, separately from
+// evaluation failures and cases which intentionally bypass type checking.
+test "official extension, macro, enum and wrapper expressions check" {
+    provide { std.sys.Host } {
+        let env = deduction_env()
+        let msg = "cel.expr.conformance.proto3.TestAllTypes"
+        env.add_message(.{ name: "$msg.Node", fields: [
+            .{ name: "payload", ty: .Object(msg.clone()) }, .{ name: "child", ty: .Object("$msg.Node") },
+        ] })
+        env.add_message(.{ name: "google.protobuf.FieldMask", fields: [.{ name: "paths", ty: list_of(.String) }] })
+        env.add_message(.{ name: "google.protobuf.Empty" })
+        let schema = env.messages.get(msg)?
+        schema.name = "cel.expr.conformance.proto2.TestAllTypes"
+        schema.proto2 = true
+        env.add_message(schema)
+        for version in ["proto2", "proto3"] {
+            env.add_enum(.{ name: "cel.expr.conformance.$version.GlobalEnum", values: [("GOO", 0), ("GAR", 1), ("GAZ", 2)] })
+            env.add_enum(.{ name: "cel.expr.conformance.$version.TestAllTypes.NestedEnum", values: [("FOO", 0), ("BAR", 1), ("BAZ", 2)] })
+        }
+        env.add_var("opt_x", .Int)
+        env.add_var("str_var", .String)
+        let count: u64 = 0
+        for suite in ["macros", "macros2", "optionals", "bindings_ext", "block_ext", "lists_ext", "sets_ext",
+                      "encoders_ext", "string_ext", "math_ext", "regex_ext", "network_ext", "wrappers", "enums"] {
+            env.add_var("x", if suite == "enums" { Type.Object(schema.name.clone()) } else { Type.Int })
+            let src = std.sys.Fs.read_text("testdata/conformance/$suite.textproto")?
+            let input = ""
+            let skip = false
+            let offset: u64 = 0
+            for line in src.lines() {
+                if line.starts_with("  test") {
+                    skip = false
+                    input = ""
+                    env.options.container = ""
+                }
+                if line.starts_with("    expr:") { input = std.text.from_utf8(suite_bytes(src, offset + 9)?)? }
+                if line.starts_with("    container:") { env.options.container = std.text.from_utf8(suite_bytes(src, offset + 14)?)? }
+                if line.starts_with("    eval_error") || line.contains("disable_check: true") { skip = true }
+                if line == "  }" && !skip && !input.is_empty() {
+                    if (try env.compile(input)) is .Err(e) { std.r#test.fail_msg("$suite: $input — $e") }
+                    count += 1
+                }
+                offset += line.len() + 1
+            }
+        }
+        assert count == 913
+    }
+}

@@ -1,0 +1,172 @@
+namespace cel
+
+// Unconstrained empty aggregates and polymorphic results get fresh names.
+// Local overload parameters never escape an application. Only successful,
+// unambiguous matches can constrain the fresh variables in the expression.
+priv struct Inference {
+    bindings: Map<str, Type>, next: u64 = 0,
+}
+
+// Bindings are append-only. Roll back only new entries, avoiding a copy of
+// every constraint accumulated so far for each overload in a large block.
+priv fn rewind(mut inf: Inference, mark: (u64, u64)) {
+    inf.next = mark.1
+    while inf.bindings.len() > mark.0 {
+        let last = inf.bindings.keys_view()[inf.bindings.len() - 1].clone()
+        let _ = inf.bindings.remove(last)
+    }
+}
+
+priv fn fresh(mut inf: Inference) -> Type {
+    inf.next += 1
+    .TypeParam("@${inf.next}")
+}
+
+priv fn substitute(t: Type, bindings: Map<str, Type>, finalize: bool) -> Type {
+    match t {
+        .TypeParam(name) => {
+            if bindings.get_view(name) is .Some(v) {
+                if finalize { return substitute(v, bindings, true) }
+                return v.to_owned()
+            }
+            if finalize { .Dyn } else { t.clone() }
+        },
+        .List(e) => list_of(substitute(e.view(), bindings, finalize)),
+        .Optional(e) => optional_of(substitute(e.view(), bindings, finalize)),
+        .Wrapper(e) => wrapper_of(substitute(e.view(), bindings, finalize)),
+        .Type(e) => type_of(substitute(e.view(), bindings, finalize)),
+        .Map(k, v) => map_of(substitute(k.view(), bindings, finalize), substitute(v.view(), bindings, finalize)),
+        .Abstract { name, params } => {
+            let args: Vec<Type> = []
+            for p in params { args.push(substitute(p, bindings, finalize)) }
+            .Abstract { name: name.clone(), params: move args }
+        },
+        _ => t.clone(),
+    }
+}
+
+priv fn deref_type(t: Type, inf: Inference) -> Type {
+    if t is .TypeParam(name) && inf.bindings.get_view(name) is .Some(v) { return deref_type(v, inf) }
+    t.clone()
+}
+
+priv fn occurs(name: str, t: Type, inf: Inference) -> bool {
+    match t {
+        .TypeParam(n) => n == name || (inf.bindings.get_view(n) is .Some(v) && occurs(name, v, inf)),
+        .List(e) | .Type(e) | .Wrapper(e) | .Optional(e) => occurs(name, e.view(), inf),
+        .Map(k, v) => occurs(name, k.view(), inf) || occurs(name, v.view(), inf),
+        .Abstract { params, .. } => {
+            for p in params { if occurs(name, p, inf) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn bind_hole(mut inf: Inference, name: str, t: Type) -> Option<Type> {
+    if occurs(name, t, inf) { return .None }
+    if !dynamic(t) { inf.bindings.insert(name.clone(), t.clone()) }
+    .Some(t.clone())
+}
+
+// Join compatible types pointwise. A mismatch bubbles out to the enclosing
+// aggregate, where the homogeneous-literal option determines whether to fail.
+priv fn join_types(mut inf: Inference, left: Type, right: Type) -> Option<Type> {
+    let a = deref_type(left, inf)
+    let b = deref_type(right, inf)
+    if a == b { return .Some(move a) }
+    if dynamic(a) || dynamic(b) { return .Some(.Dyn) }
+    // Prefer the existing representative when joining a run of empty literals.
+    if b is .TypeParam(n) { return bind_hole(mut inf, n, a) }
+    if a is .TypeParam(n) { return bind_hole(mut inf, n, b) }
+    if (a == .Null && nullable(b)) || (b is .Wrapper(p) && p.view() == a) { return .Some(move b) }
+    if (b == .Null && nullable(a)) || (a is .Wrapper(p) && p.view() == b) { return .Some(move a) }
+    if a is .List(x) && b is .List(y) {
+        let .Some(e) = join_types(mut inf, x.view(), y.view()) else { return .None }
+        return .Some(list_of(move e))
+    }
+    if a is .Optional(x) && b is .Optional(y) {
+        let .Some(e) = join_types(mut inf, x.view(), y.view()) else { return .None }
+        return .Some(optional_of(move e))
+    }
+    if a is .Map(k, v) && b is .Map(l, w) {
+        let .Some(key) = join_types(mut inf, k.view(), l.view()) else { return .None }
+        let .Some(val) = join_types(mut inf, v.view(), w.view()) else { return .None }
+        return .Some(map_of(move key, move val))
+    }
+    if a is .Type(_) && b is .Type(_) { return .Some(type_of(.Dyn)) }
+    if a is .Abstract { name, params } && b is .Abstract { name: n, params: ps } &&
+       name == n && params.len() == ps.len() {
+        let args: Vec<Type> = []
+        for i in 0..params.len() {
+            let .Some(v) = join_types(mut inf, params[i], ps[i]) else { return .None }
+            args.push(move v)
+        }
+        return .Some(.Abstract { name: name.clone(), params: move args })
+    }
+    .None
+}
+
+pub fn is_assignable(expected: Type, actual: Type) -> bool {
+    let inf = Inference { bindings: Map.new() }
+    let local: Map<str, Type> = Map.new()
+    match_param(mut inf, mut local, expected, actual)
+}
+
+priv fn match_param(mut inf: Inference, mut local: Map<str, Type>, pattern: Type, actual: Type) -> bool {
+    let value = deref_type(actual, inf)
+    if pattern is .TypeParam(n) {
+        if local.get_view(n) is .Some(prev) {
+            let .Some(joined) = join_types(mut inf, prev, value) else { return false }
+            local.insert(n.clone(), move joined)
+        } else { local.insert(n.clone(), value.clone()) }
+        return true
+    }
+    if pattern == .Dyn || pattern == .Any { return true }
+    if dynamic(value) {
+        let names: Vec<str> = []
+        collect_params(pattern, mut names)
+        for n in names { local.insert(n.clone(), .Dyn) }
+        return true
+    }
+    if value is .TypeParam(n) {
+        let names: Vec<str> = []
+        collect_params(pattern, mut names)
+        for p in names {
+            if !local.contains(p) { local.insert(p.clone(), fresh(mut inf)) }
+        }
+        let target = substitute(pattern, local, false)
+        return bind_hole(mut inf, n, target).is_some()
+    }
+    if pattern == value || (value == .Null && nullable(pattern)) { return true }
+    match pattern {
+        .List(e) => value is .List(x) && match_param(mut inf, mut local, e.view(), x.view()),
+        .Optional(e) => value is .Optional(x) && match_param(mut inf, mut local, e.view(), x.view()),
+        .Map(k, v) => value is .Map(x, y) && match_param(mut inf, mut local, k.view(), x.view()) &&
+                       match_param(mut inf, mut local, v.view(), y.view()),
+        .Type(e) => value is .Type(x) && match_param(mut inf, mut local, e.view(), x.view()),
+        .Wrapper(e) => match_param(mut inf, mut local, e.view(), value),
+        .Abstract { name, params } => {
+            let .Abstract { name: n, params: ps } = value else { return false }
+            if n != name || ps.len() != params.len() { return false }
+            for i in 0..params.len() {
+                if !match_param(mut inf, mut local, params[i], ps[i]) { return false }
+            }
+            true
+        },
+        _ => value is .Wrapper(p) && p.view() == pattern,
+    }
+}
+
+priv fn apply_signature(mut inf: Inference, decl: OverloadDecl, args: [Type]) -> Option<Type> {
+    let local: Map<str, Type> = Map.new()
+    for i in 0..args.len() {
+        if !match_param(mut inf, mut local, decl.params[i], args[i]) { return .None }
+    }
+    let names: Vec<str> = []
+    collect_params(decl.result, mut names)
+    for n in names {
+        if !local.contains(n) { local.insert(n.clone(), fresh(mut inf)) }
+    }
+    .Some(substitute(decl.result, local, false))
+}

@@ -1,0 +1,249 @@
+namespace cel
+
+// A member's first parameter is its receiver. Keep the generic parameter
+// inventory in the public declaration even for nested list/map patterns.
+priv fn collect_params(t: Type, mut names: Vec<str>) {
+    match t {
+        .TypeParam(n) => { if !names.contains(n) { names.push(n.clone()) } },
+        .List(e) | .Type(e) | .Optional(e) | .Wrapper(e) => collect_params(e.view(), mut names),
+        .Map(k, v) => { collect_params(k.view(), mut names); collect_params(v.view(), mut names) },
+        .Abstract { params, .. } => { for p in params { collect_params(p, mut names) } },
+        _ => {},
+    }
+}
+
+priv fn Env.signature(mut env: Env, name: str, id: str, member: bool, params: Vec<Type>, result: Type) {
+    let names: Vec<str> = []
+    for p in params { collect_params(p, mut names) }
+    collect_params(result, mut names)
+    env.add_function(.{ name: name.clone(), overloads: [.{
+        id: id.clone(), params: params.clone(), result: result.clone(), is_member: member, type_params: move names,
+    }] })
+}
+
+priv fn register_signatures(mut env: Env) {
+    let t = Type.TypeParam("T")
+    let k = Type.TypeParam("K")
+    let list = list_of(t.clone())
+    let map = map_of(k.clone(), t.clone())
+    env.signature("_?_:_", "conditional", false, [.Bool, t.clone(), t.clone()], t)
+    env.signature("_==_", "equals", false, [t.clone(), t.clone()], .Bool)
+    env.signature("_!=_", "not_equals", false, [t.clone(), t.clone()], .Bool)
+    env.signature("_&&_", "logical_and", false, [.Bool, .Bool], .Bool)
+    env.signature("_||_", "logical_or", false, [.Bool, .Bool], .Bool)
+    env.signature("!_", "logical_not", false, [.Bool], .Bool)
+    env.signature("@not_strictly_false", "not_strictly_false", false, [.Bool], .Bool)
+    env.signature("@in", "in_list", false, [t.clone(), list.clone()], .Bool)
+    env.signature("@in", "in_map", false, [k.clone(), map.clone()], .Bool)
+    env.signature("_[_]", "index_list", false, [list.clone(), .Int], t)
+    env.signature("_[_]", "index_map", false, [map.clone(), k.clone()], t)
+    env.signature("type", "type", false, [t.clone()], type_of(t.clone()))
+    env.signature("dyn", "to_dyn", false, [t.clone()], .Dyn)
+    let sized: Vec<Type> = [.String, .Bytes, list.clone(), map.clone()]
+    for ty in sized {
+        let n = ty.type_name()
+        env.signature("size", "size_$n", false, [ty.clone()], .Int)
+        env.signature("size", "${n}_size", true, [ty.clone()], .Int)
+    }
+    for name in ["contains", "startsWith", "endsWith", "matches"] {
+        env.signature(name, "${name}_string", true, [.String, .String], .Bool)
+    }
+    env.signature("matches", "matches", false, [.String, .String], .Bool)
+    for op in ["proto.getExt", "proto.hasExt"] {
+        env.signature(op, op, false, [.Dyn, .Dyn], if op == "proto.getExt" { Type.Dyn } else { Type.Bool })
+    }
+    env.operators()
+    env.conversions()
+    if env.options.optionals { env.optional_signatures() }
+    if env.options.strings { env.string_signatures() }
+    if env.options.math { env.math_signatures() }
+    if env.options.network { env.network_signatures() }
+    if env.options.lists {
+        env.signature("slice", "list_slice", true, [list.clone(), .Int, .Int], list)
+        env.signature("flatten", "list_flatten", true, [list.clone()], list_of(.Dyn))
+        env.signature("flatten", "list_flatten_depth", true, [list.clone(), .Int], list_of(.Dyn))
+        for name in ["distinct", "sort", "reverse"] {
+            env.signature(name, "list_$name", true, [list.clone()], list)
+        }
+        env.signature("sortBy", "list_sort_by", true, [list.clone(), t.clone(), .Dyn], list)
+        env.signature("lists.range", "lists_range", false, [.Int], list_of(.Int))
+    }
+    if env.options.sets {
+        for name in ["contains", "equivalent", "intersects"] {
+            env.signature("sets.$name", "sets_$name", false, [list_of(.Dyn), list_of(.Dyn)], .Bool)
+        }
+    }
+    if env.options.encoders {
+        env.signature("base64.encode", "base64_encode", false, [.Bytes], .String)
+        env.signature("base64.decode", "base64_decode", false, [.String], .Bytes)
+    }
+    if env.options.regex {
+        env.signature("regex.extract", "regex_extract", false, [.String, .String], optional_of(.String))
+        env.signature("regex.extractAll", "regex_extract_all", false, [.String, .String], list_of(.String))
+        env.signature("regex.replace", "regex_replace", false, [.String, .String, .String], .String)
+        env.signature("regex.replace", "regex_replace_limit", false, [.String, .String, .String, .Int], .String)
+    }
+    if env.options.macros2 {
+        env.signature("cel.@mapInsert", "map_insert", false, [map.clone(), k.clone(), t.clone()], map)
+        env.signature("cel.@mapInsert", "map_insert_all", false, [map.clone(), map.clone()], map)
+    }
+    if env.options.block { env.signature("cel.block", "cel_block", false, [list_of(.Dyn), t.clone()], t) }
+}
+
+priv fn Env.operators(mut env: Env) {
+    let numbers: Vec<Type> = [.Int, .Uint, .Double]
+    for ty in numbers {
+        let n = ty.type_name()
+        env.signature("_+_", "add_$n", false, [ty.clone(), ty.clone()], ty)
+        env.signature("_-_", "subtract_$n", false, [ty.clone(), ty.clone()], ty)
+        env.signature("_*_", "multiply_$n", false, [ty.clone(), ty.clone()], ty)
+        env.signature("_/_", "divide_$n", false, [ty.clone(), ty.clone()], ty)
+        if ty != .Double { env.signature("_%_", "modulo_$n", false, [ty.clone(), ty.clone()], ty) }
+        if ty != .Uint { env.signature("-_", "negate_$n", false, [ty.clone()], ty) }
+    }
+    let concat: Vec<Type> = [.String, .Bytes, list_of(.TypeParam("T"))]
+    for ty in concat { env.signature("_+_", "add_${ty.type_name()}", false, [ty.clone(), ty.clone()], ty) }
+    env.signature("_+_", "add_duration_duration", false, [.Duration, .Duration], .Duration)
+    env.signature("_+_", "add_timestamp_duration", false, [.Timestamp, .Duration], .Timestamp)
+    env.signature("_+_", "add_duration_timestamp", false, [.Duration, .Timestamp], .Timestamp)
+    env.signature("_-_", "subtract_duration_duration", false, [.Duration, .Duration], .Duration)
+    env.signature("_-_", "subtract_timestamp_duration", false, [.Timestamp, .Duration], .Timestamp)
+    env.signature("_-_", "subtract_timestamp_timestamp", false, [.Timestamp, .Timestamp], .Duration)
+    let ordered: Vec<Type> = [.Bool, .Int, .Uint, .Double, .Bytes, .String, .Timestamp, .Duration]
+    for op in [("_<_", "less"), ("_<=_", "less_equals"), ("_>_", "greater"), ("_>=_", "greater_equals")] {
+        for ty in ordered {
+            env.signature(op.0, "${op.1}_${short_name(ty)}", false, [ty.clone(), ty.clone()], .Bool)
+            if env.options.cross_type_numeric_comparisons && numbers.contains(ty) {
+                for rhs in numbers {
+                    if ty != rhs {
+                        env.signature(op.0, "${op.1}_${ty.type_name()}_${rhs.type_name()}", false, [ty.clone(), rhs.clone()], .Bool)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn short_name(t: Type) -> str {
+    match t { .Timestamp => "timestamp", .Duration => "duration", _ => t.type_name() }
+}
+
+priv fn Env.convert(mut env: Env, result: Type, inputs: Vec<Type>) {
+    let n = short_name(result)
+    for ty in inputs { env.signature(n, "${short_name(ty)}_to_$n", false, [ty.clone()], result) }
+}
+
+priv fn Env.conversions(mut env: Env) {
+    env.convert(.Int, [.Int, .Uint, .Double, .String, .Timestamp, .Duration])
+    env.convert(.Uint, [.Int, .Uint, .Double, .String])
+    env.convert(.Double, [.Int, .Uint, .Double, .String])
+    env.convert(.Bool, [.Bool, .String])
+    env.convert(.Bytes, [.String, .Bytes])
+    env.convert(.String, [.String, .Bytes, .Bool, .Int, .Uint, .Double, .Timestamp, .Duration])
+    env.convert(.Timestamp, [.String, .Int, .Timestamp])
+    env.convert(.Duration, [.String, .Duration])
+    for name in ["getFullYear", "getMonth", "getDayOfYear", "getDayOfMonth", "getDate", "getDayOfWeek",
+                 "getHours", "getMinutes", "getSeconds", "getMilliseconds"] {
+        env.signature(name, "timestamp_$name", true, [.Timestamp], .Int)
+        env.signature(name, "timestamp_${name}_with_tz", true, [.Timestamp, .String], .Int)
+        if name is "getHours" | "getMinutes" | "getSeconds" | "getMilliseconds" {
+            env.signature(name, "duration_$name", true, [.Duration], .Int)
+        }
+    }
+}
+
+priv fn Env.optional_signatures(mut env: Env) {
+    let t = Type.TypeParam("T")
+    let k = Type.TypeParam("K")
+    let opt = optional_of(t.clone())
+    env.signature("optional.of", "optional_of", false, [t.clone()], opt)
+    env.signature("optional.ofNonZeroValue", "optional_ofNonZeroValue", false, [t.clone()], opt)
+    env.signature("optional.none", "optional_none", false, [], opt)
+    env.signature("hasValue", "optional_hasValue", true, [opt.clone()], .Bool)
+    env.signature("value", "optional_value", true, [opt.clone()], t)
+    env.signature("or", "optional_or", true, [opt.clone(), opt.clone()], opt)
+    env.signature("orValue", "optional_orValue", true, [opt.clone(), t.clone()], t)
+    for name in ["first", "last"] { env.signature(name, "list_$name", true, [list_of(t.clone())], opt) }
+    env.signature("_?._", "select_optional_field", false, [.Dyn, .String], optional_of(.Dyn))
+    for pair in [(list_of(t.clone()), Type.Int), (map_of(k.clone(), t.clone()), k.clone())] {
+        let n = pair.0.type_name()
+        env.signature("_[?_]", "${n}_optindex", false, [pair.0.clone(), pair.1.clone()], opt)
+        env.signature("_[?_]", "optional_${n}_optindex", false, [optional_of(pair.0.clone()), pair.1.clone()], opt)
+        env.signature("_[_]", "optional_${n}_index", false, [optional_of(pair.0.clone()), pair.1.clone()], opt)
+    }
+}
+
+priv fn Env.string_signatures(mut env: Env) {
+    let strings = list_of(.String)
+    for name in ["trim", "lowerAscii", "upperAscii", "reverse"] {
+        env.signature(name, "string_$name", true, [.String], .String)
+    }
+    for name in ["indexOf", "lastIndexOf"] {
+        env.signature(name, "string_$name", true, [.String, .String], .Int)
+        env.signature(name, "string_${name}_offset", true, [.String, .String, .Int], .Int)
+    }
+    env.signature("charAt", "string_charAt", true, [.String, .Int], .String)
+    env.signature("substring", "string_substring", true, [.String, .Int], .String)
+    env.signature("substring", "string_substring_end", true, [.String, .Int, .Int], .String)
+    env.signature("split", "string_split", true, [.String, .String], strings)
+    env.signature("split", "string_split_limit", true, [.String, .String, .Int], strings)
+    env.signature("join", "list_join", true, [strings.clone()], .String)
+    env.signature("join", "list_join_separator", true, [strings.clone(), .String], .String)
+    env.signature("replace", "string_replace", true, [.String, .String, .String], .String)
+    env.signature("replace", "string_replace_limit", true, [.String, .String, .String, .Int], .String)
+    env.signature("format", "string_format", true, [.String, list_of(.Dyn)], .String)
+    env.signature("strings.quote", "strings_quote", false, [.String], .String)
+}
+
+priv fn Env.math_signatures(mut env: Env) {
+    for name in ["ceil", "floor", "round", "trunc", "sqrt"] {
+        env.signature("math.$name", "math_$name", false, [.Double], .Double)
+    }
+    for name in ["isInf", "isNaN", "isFinite"] { env.signature("math.$name", "math_$name", false, [.Double], .Bool) }
+    let numbers: Vec<Type> = [.Int, .Uint, .Double]
+    for ty in numbers {
+        let n = ty.type_name()
+        for name in ["abs", "sign", "greatest", "least"] {
+            env.signature("math.$name", "math_${name}_$n", false, [ty.clone()], ty)
+        }
+        for name in ["greatest", "least"] {
+            env.signature("math.$name", "math_${name}_list_$n", false, [list_of(ty.clone())], ty)
+            for rhs in numbers {
+                let result = if ty == rhs { ty } else { Type.Dyn }
+                env.signature("math.$name", "math_${name}_${n}_${rhs.type_name()}", false, [ty.clone(), rhs.clone()], result)
+            }
+        }
+        if ty == .Double { continue }
+        env.signature("math.bitNot", "math_bitNot_$n", false, [ty.clone()], ty)
+        for name in ["bitAnd", "bitOr", "bitXor"] {
+            env.signature("math.$name", "math_${name}_$n", false, [ty.clone(), ty.clone()], ty)
+        }
+        for name in ["bitShiftLeft", "bitShiftRight"] {
+            env.signature("math.$name", "math_${name}_$n", false, [ty.clone(), .Int], ty)
+        }
+    }
+}
+
+priv fn Env.network_signatures(mut env: Env) {
+    let ip = Type.Abstract { name: "net.IP", params: [] }
+    let cidr = Type.Abstract { name: "net.CIDR", params: [] }
+    type_constant(mut env, "net.IP", ip)
+    type_constant(mut env, "net.CIDR", cidr)
+    env.signature("ip", "string_to_ip", false, [.String], ip)
+    env.signature("cidr", "string_to_cidr", false, [.String], cidr)
+    env.signature("ip", "cidr_ip", true, [cidr.clone()], ip)
+    env.signature("string", "ip_to_string", false, [ip.clone()], .String)
+    env.signature("string", "cidr_to_string", false, [cidr.clone()], .String)
+    env.signature("isIP", "is_ip", false, [.String], .Bool)
+    env.signature("ip.isCanonical", "ip_is_canonical", false, [.String], .Bool)
+    env.signature("family", "ip_family", true, [ip.clone()], .Int)
+    for name in ["isLoopback", "isUnspecified", "isLinkLocalMulticast", "isLinkLocalUnicast", "isGlobalUnicast"] {
+        env.signature(name, "ip_$name", true, [ip.clone()], .Bool)
+    }
+    env.signature("containsIP", "cidr_contains_ip", true, [cidr.clone(), ip.clone()], .Bool)
+    env.signature("containsIP", "cidr_contains_ip_string", true, [cidr.clone(), .String], .Bool)
+    env.signature("containsCIDR", "cidr_contains_cidr", true, [cidr.clone(), cidr.clone()], .Bool)
+    env.signature("containsCIDR", "cidr_contains_cidr_string", true, [cidr.clone(), .String], .Bool)
+    env.signature("masked", "cidr_masked", true, [cidr.clone()], cidr)
+    env.signature("prefixLength", "cidr_prefix_length", true, [cidr.clone()], .Int)
+}

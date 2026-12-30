@@ -7,7 +7,9 @@ pub enum Type {
     List(Box<Type>),
     Map(Box<Type>, Box<Type>),
     Type(Box<Type>),
-    Object(str),
+    Object(str), Enum(str), Any,
+    Optional(Box<Type>), Wrapper(Box<Type>), TypeParam(str),
+    Abstract { name: str, params: Vec<Type> },
 }
 
 pub fn Type.type_name(t: Type) -> str {
@@ -25,6 +27,39 @@ pub fn Type.type_name(t: Type) -> str {
         .List(_) => "list",
         .Map(_, _) => "map",
         .Type(_) => "type",
-        .Object(name) => name.clone(),
+        .Object(name) | .Enum(name) | .TypeParam(name) => name.clone(),
+        .Abstract { name, .. } => name.clone(),
+        .Any => "google.protobuf.Any",
+        .Optional(_) => "optional_type",
+        .Wrapper(p) => p.view().type_name(),
     }
+}
+
+pub fn list_of(move elem: Type) -> Type { .List(Box.new(move elem)) }
+pub fn map_of(move key: Type, move val: Type) -> Type { .Map(Box.new(move key), Box.new(move val)) }
+pub fn optional_of(move elem: Type) -> Type { .Optional(Box.new(move elem)) }
+pub fn wrapper_of(move elem: Type) -> Type { .Wrapper(Box.new(move elem)) }
+pub fn type_of(move elem: Type) -> Type { .Type(Box.new(move elem)) }
+
+pub fn format_type(t: Type) -> str {
+    match t {
+        .List(e) => "list(${format_type(e.view())})",
+        .Map(k, v) => "map(${format_type(k.view())}, ${format_type(v.view())})",
+        .Type(e) => "type(${format_type(e.view())})",
+        .Optional(e) => "optional_type(${format_type(e.view())})",
+        .Wrapper(e) => "wrapper(${format_type(e.view())})",
+        .Abstract { name, params } => {
+            if params.is_empty() { return name.clone() }
+            let parts: Vec<str> = []
+            for p in params { parts.push(format_type(p)) }
+            let body = std.text.join(parts, ", ")
+            "$name($body)"
+        },
+        _ => t.type_name(),
+    }
+}
+
+priv fn dynamic(t: Type) -> bool { t is .Dyn | .Any }
+priv fn nullable(t: Type) -> bool {
+    t is .Object(_) | .Timestamp | .Duration | .Wrapper(_) | .Optional(_) | .Abstract { .. }
 }
